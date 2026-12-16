@@ -1,0 +1,129 @@
+{
+  "nef": "/home/alarm/parking_ai/kneo_pi_deploy/nef_out_kl730/models_730.nef",
+  "kp_mode": "image",
+  "eval_images": 34,
+  "conf_thres": 0.3,
+  "timing": {
+    "avg_pre_ms": 8.04,
+    "avg_pack_ms": 4.69,
+    "avg_npu_ms": 30.47,
+    "avg_post_ms": 28.48,
+    "avg_total_ms": 71.68,
+    "npu_fps": 32.82,
+    "e2e_fps": 13.95
+  },
+  "overall": {
+    "total_stalls": 1739,
+    "tp": 169,
+    "tn": 1483,
+    "fp": 57,
+    "fn": 30,
+    "accuracy": 95.0,
+    "precision": 74.78,
+    "recall": 84.92,
+    "f1": 79.53
+  },
+  "by_lot": {
+    "信州松本機場第二停車場": {
+      "total_stalls": 1545,
+      "tp": 119,
+      "tn": 1340,
+      "fp": 57,
+      "fn": 29,
+      "accuracy": 94.43,
+      "precision": 67.61,
+      "recall": 80.41,
+      "f1": 73.46
+    },
+    "草津天狗山停車場一號": {
+      "total_stalls": 154,
+      "tp": 15,
+      "tn": 139,
+      "fp": 0,
+      "fn": 0,
+      "accuracy": 100.0,
+      "precision": 100.0,
+      "recall": 100.0,
+      "f1": 100.0
+    },
+    "Lublin賣場停車場": {
+      "total_stalls": 40,
+      "tp": 35,
+      "tn": 4,
+      "fp": 0,
+      "fn": 1,
+      "accuracy": 97.5,
+      "precision": 100.0,
+      "recall": 97.22,
+      "f1": 98.59
+    }
+  },
+  "by_lot_light": {
+    "信州松本機場第二停車場 (day)": {
+      "total_stalls": 927,
+      "tp": 112,
+      "tn": 742,
+      "fp": 47,
+      "fn": 26,
+      "accuracy": 92.13,
+      "precision": 70.44,
+      "recall": 81.16,
+      "f1": 75.42
+    },
+    "信州松本機場第二停車場 (night)": {
+      "total_stalls": 618,
+      "tp": 7,
+      "tn": 598,
+      "fp": 10,
+      "fn": 3,
+      "accuracy": 97.9,
+      "precision": 41.18,
+      "recall": 70.0,
+      "f1": 51.85
+    },
+    "草津天狗山停車場一號 (day)": {
+      "total_stalls": 112,
+      "tp": 15,
+      "tn": 97,
+      "fp": 0,
+      "fn": 0,
+      "accuracy": 100.0,
+      "precision": 100.0,
+      "recall": 100.0,
+      "f1": 100.0
+    },
+    "草津天狗山停車場一號 (night)": {
+      "total_stalls": 42,
+      "tp": 0,
+      "tn": 42,
+      "fp": 0,
+      "fn": 0,
+      "accuracy": 100.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0
+    },
+    "Lublin賣場停車場 (day)": {
+      "total_stalls": 25,
+      "tp": 22,
+      "tn": 3,
+      "fp": 0,
+      "fn": 0,
+      "accuracy": 100.0,
+      "precision": 100.0,
+      "recall": 100.0,
+      "f1": 100.0
+    },
+    "Lublin賣場停車場 (night)": {
+      "total_stalls": 15,
+      "tp": 13,
+      "tn": 1,
+      "fp": 0,
+      "fn": 1,
+      "accuracy": 93.33,
+      "precision": 100.0,
+      "recall": 92.86,
+      "f1": 96.3
+    }
+  }
+}

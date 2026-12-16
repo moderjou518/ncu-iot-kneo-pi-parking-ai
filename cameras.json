@@ -1,0 +1,49 @@
+{
+  "output_base_dir": "/Users/moder/Documents/NCU/IOT/停車場",
+  "jpeg_quality": 2,
+  "defaults": {
+    "interval_minutes": 10,
+    "skip_identical": true,
+    "skip_black": true,
+    "min_brightness_mean": 35.0,
+    "min_brightness_p95": 45
+  },
+  "cameras": [
+    {
+      "id": "tenguyamaparking1",
+      "name": "草津天狗山停車場一號",
+      "url": "https://tw.live/cam/?id=tenguyamaparking1",
+      "interval_minutes": 10,
+      "enabled": true,
+      "skip_identical": true,
+      "skip_black": true
+    },
+    {
+      "id": "matsumotoairportparking",
+      "name": "信州松本機場第二停車場",
+      "url": "https://tw.live/cam/?id=matsumotoairportparking",
+      "interval_minutes": 10,
+      "enabled": true,
+      "skip_identical": true,
+      "skip_black": true
+    },
+    {
+      "id": "jpkyukaruizawaparkinglot",
+      "name": "舊輕井澤町營停車場",
+      "url": "https://tw.live/en/cam/jpkyukaruizawaparkinglot/",
+      "interval_minutes": 10,
+      "enabled": false,
+      "skip_identical": true,
+      "skip_black": true
+    },
+    {
+      "id": "worldcam_lublin",
+      "name": "Lublin賣場停車場",
+      "url": "https://worldcam.live/pl/webcam/lublin",
+      "interval_minutes": 10,
+      "enabled": true,
+      "skip_identical": true,
+      "skip_black": true
+    }
+  ]
+}

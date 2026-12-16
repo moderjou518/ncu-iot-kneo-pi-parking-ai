@@ -1,0 +1,40 @@
+# OS / Python / IDE
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv_yolo/
+*.log
+logs/
+
+# Runtime collector state & raw collected images (1,700+ images)
+.collector.lock
+.collector_state.json
+停車場/
+
+# Training datasets, cloned upstream YOLOv7, large checkpoints & video outputs
+dataset/
+yolov7/
+runs_train/
+baseline_results/
+finetuned_results/
+demo/
+upload_pack/
+*.pt
+*.onnx
+*.mp4
+*.bie
+
+# Calibration images & transient board test snapshots
+kneo_pi_deploy/calib_images/
+kneo_pi_deploy/verify_matsumoto_onnx.jpg
+kneo_pi_deploy/board_results/live_demo_snapshot.jpg
+kneo_pi_deploy/board_results/test_v2_*.jpg
+kneo_pi_deploy/board_results/unseen_1216/
+kneo_pi_deploy/nef_out_kl730/*.json
+kneo_pi_deploy/nef_out_kl730/*.log
+kneo_pi_deploy/nef_out_kl730/analysis/
+kneo_pi_deploy/nef_out_kl730/compile/
+
+# Large binary report documents (maintained on Google Drive)
+*.docx
+*.pdf

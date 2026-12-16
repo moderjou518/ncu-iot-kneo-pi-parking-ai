@@ -1,0 +1,18 @@
+[Unit]
+Description=KNEO Pi (KL730 NPU) AI Parking Space Live Web Dashboard
+After=network-online.target NetworkManager.service avahi-daemon.service leipzig-drivers.service nnm-usb-companion.service usb-over-ethernet.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alarm
+WorkingDirectory=/home/alarm/parking_ai
+ExecStartPre=/usr/bin/sleep 4
+ExecStart=/usr/bin/python3 /home/alarm/parking_ai/kneo_pi_deploy/kneo_pi_live_demo.py --port 8080
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/alarm/parking_ai/live_demo.log
+StandardError=append:/home/alarm/parking_ai/live_demo.log
+
+[Install]
+WantedBy=multi-user.target

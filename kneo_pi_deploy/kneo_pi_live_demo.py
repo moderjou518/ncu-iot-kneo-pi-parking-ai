@@ -2309,6 +2309,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     word-break: break-word;
   }
   .lg-sq { display: inline-block; width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; }
+  .roi-link-btn {
+    margin-top: auto;
+    display: block;
+    width: 100%;
+    text-align: center;
+    text-decoration: none;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(14, 116, 144, 0.22);
+    color: #7dd3fc;
+    font-size: 12px;
+    font-weight: 700;
+    transition: all 0.15s ease;
+  }
+  .roi-link-btn:hover {
+    background: rgba(14, 116, 144, 0.45);
+    border-color: var(--blue);
+    color: #fff;
+  }
 
   @media (max-width: 1280px) {
     .main-grid { grid-template-columns: 178px minmax(0, 1fr) 190px; gap: 6px; }
@@ -2442,6 +2462,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span><span class="lg-sq" style="background:#f0372d"></span>紅色：已佔用 ROI</span>
         <span><span class="lg-sq" style="background:#32d7ff"></span>淺藍框＋黃點（選開）：偵測車輛與車底接地錨點</span>
       </div>
+
+      <a class="roi-link-btn" href="/roi" target="_blank" rel="noopener" title="開啟 2D 透視 ROI 車格標定畫面（新分頁）">📐 ROI 車格設定畫面 ↗</a>
     </aside>
   </main>
 
@@ -2816,13 +2838,77 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(engine: LiveInferenceEngine, grabber: MultiLotFrameGrabber):
+def make_handler(
+    engine: LiveInferenceEngine,
+    grabber: MultiLotFrameGrabber,
+    roi_dir: Path = DEFAULT_ROI_DIR,
+):
+    roi_tool_html = SCRIPT_DIR.parent / "roi_tool" / "index.html"
+    roi_samples_dir = SCRIPT_DIR.parent / "roi_samples"
+    if not roi_samples_dir.is_dir():
+        roi_samples_dir = SCRIPT_DIR.parent / "停車場"
+
+    def _safe_roi_path(lot_name: str) -> Path | None:
+        clean = Path(lot_name).name
+        if not clean or clean in (".", ".."):
+            return None
+        return roi_dir / f"{clean}.json"
+
+    def _safe_sample_img(rel_path: str) -> Path | None:
+        try:
+            cand = (roi_samples_dir / rel_path).resolve()
+            if roi_samples_dir.resolve() in cand.parents and cand.is_file():
+                return cand
+        except Exception:
+            pass
+        return None
+
+    def _list_roi_lots() -> list[dict]:
+        lots = []
+        if not roi_samples_dir.is_dir():
+            return lots
+        for lot_dir in sorted(roi_samples_dir.iterdir()):
+            if not lot_dir.is_dir():
+                continue
+            imgs = sorted(lot_dir.rglob("*.jpg"))
+            if not imgs:
+                continue
+            rel_samples = [str(p.relative_to(roi_samples_dir)) for p in imgs[:30]]
+            default_rel = rel_samples[0]
+            roi_file = roi_dir / f"{lot_dir.name}.json"
+            saved_spots = 0
+            if roi_file.is_file():
+                try:
+                    saved_spots = len(json.loads(roi_file.read_text(encoding="utf-8")).get("spots", []))
+                except Exception:
+                    pass
+            lots.append({
+                "name": lot_dir.name,
+                "total_images": len(imgs),
+                "default_image": default_rel,
+                "samples": rel_samples,
+                "saved_spots": saved_spots,
+            })
+        return lots
+
     class DemoHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
+        def _send_json(self, obj, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
-            path = self.path.split("?")[0]
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
             if path in ("/", "/index.html"):
                 body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
@@ -2830,6 +2916,53 @@ def make_handler(engine: LiveInferenceEngine, grabber: MultiLotFrameGrabber):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path in ("/roi", "/roi/"):
+                if not roi_tool_html.is_file():
+                    self.send_error(404, "ROI tool HTML not found on board")
+                    return
+                body = roi_tool_html.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/lots":
+                self._send_json({"lots": _list_roi_lots(), "roi_dir": str(roi_dir)})
+                return
+
+            if path == "/api/image":
+                rel = qs.get("path", [""])[0]
+                img_p = _safe_sample_img(rel)
+                if not img_p:
+                    self._send_json({"error": "Image not found"}, status=404)
+                    return
+                data = img_p.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path == "/api/roi":
+                lot_name = qs.get("lot", [""])[0]
+                roi_path = _safe_roi_path(lot_name)
+                if not roi_path:
+                    self._send_json({"error": "Invalid lot name"}, status=400)
+                    return
+                if not roi_path.is_file():
+                    self._send_json({"lot_name": lot_name, "spots": []})
+                    return
+                try:
+                    self._send_json(json.loads(roi_path.read_text(encoding="utf-8")))
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
                 return
 
             if path == "/api/status":
@@ -2912,6 +3045,61 @@ def make_handler(engine: LiveInferenceEngine, grabber: MultiLotFrameGrabber):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/api/roi":
+                lot_name = payload.get("lot_name", "")
+                roi_path = _safe_roi_path(lot_name)
+                if not roi_path:
+                    self._send_json({"error": "Invalid lot_name"}, status=400)
+                    return
+                w = int(payload.get("image_width") or 0)
+                h = int(payload.get("image_height") or 0)
+                ref_img = payload.get("reference_image", "")
+                if (w <= 0 or h <= 0) and ref_img:
+                    p = _safe_sample_img(ref_img)
+                    if p:
+                        im = cv2.imread(str(p))
+                        if im is not None:
+                            h, w = im.shape[:2]
+                spots_out = []
+                for idx, sp in enumerate(payload.get("spots", []), start=1):
+                    pts = [[round(float(x), 1), round(float(y), 1)] for x, y in sp.get("points", [])]
+                    if len(pts) < 3:
+                        continue
+                    pts_norm = [[round(x / w, 6), round(y / h, 6)] for x, y in pts] if (w > 0 and h > 0) else []
+                    spots_out.append({
+                        "id": sp.get("id") or f"S{idx:03d}",
+                        "points": pts,
+                        "points_norm": pts_norm,
+                    })
+                out_doc = {
+                    "lot_name": lot_name,
+                    "reference_image": ref_img,
+                    "image_width": w,
+                    "image_height": h,
+                    "spot_count": len(spots_out),
+                    "updated_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                    "spots": spots_out,
+                }
+                roi_dir.mkdir(parents=True, exist_ok=True)
+                bak = roi_path.with_suffix(".json.bak")
+                if roi_path.is_file() and not bak.exists():
+                    shutil.copy2(roi_path, bak)
+                tmp = roi_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, roi_path)
+                # Hot-reload ROI spots in live inference engine immediately
+                for lot_cfg in engine.lots_by_key.values():
+                    if lot_cfg.get("roi_file") == roi_path.name:
+                        lot_cfg["spots"] = spots_out
+                        print(f"[ROI] Hot-reloaded {roi_path.name} ({len(spots_out)} spots)", flush=True)
+                self._send_json({
+                    "ok": True,
+                    "saved_path": str(roi_path),
+                    "spot_count": len(spots_out),
+                    "updated_at": out_doc["updated_at"],
+                })
                 return
 
             if path == "/api/line/send":
@@ -3059,7 +3247,7 @@ def main():
         show_boxes=args.show_boxes,
     )
 
-    server = ThreadedHTTPServer((args.host, args.port), make_handler(engine, grabber))
+    server = ThreadedHTTPServer((args.host, args.port), make_handler(engine, grabber, roi_dir=args.roi_dir))
     print(f"\n🚀 KNEO Pi Multi-Lot Live Dashboard running at: http://<KNEO-PI-IP>:{args.port}/")
     print(f"   Default lot: {args.lot} ({args.mode}) | show_boxes={args.show_boxes}\n", flush=True)
 

@@ -20,17 +20,21 @@ import argparse
 import base64
 import http.server
 import json
+import os
 import re
+import select
 import shutil
 import signal
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
@@ -52,6 +56,14 @@ from kneo_pi_inference import (  # noqa: E402
 
 DEFAULT_NEF = SCRIPT_DIR / "nef_out_kl730" / "models_730.nef"
 DEFAULT_ROI_DIR = SCRIPT_DIR.parent / "rois"
+DEFAULT_STATS_DB = SCRIPT_DIR.parent / "parking_stats.db"
+DEFAULT_LINE_CONFIG = SCRIPT_DIR.parent / "line_config.env"
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+LINE_COOLDOWN_SEC = 10.0
+LINE_TIMEOUT_SEC = 10.0
+TAIPEI_TZ = timezone(timedelta(hours=8))
+SCHEDULED_CONF_THRES = 0.30
+LOT_TIMEOUT_SEC = {"lublin": 45.0, "tenguyama": 30.0, "matsumoto": 30.0}
 
 HTTP_HEADERS = {
     "User-Agent": (
@@ -97,6 +109,9 @@ LOT_CONFIGS = [
 
 
 def find_yt_dlp() -> list[str]:
+    for d in (SCRIPT_DIR.parent / "yt_dlp_dir", SCRIPT_DIR / "yt_dlp_dir"):
+        if d.is_dir() and (d / "__main__.py").is_file():
+            return [sys.executable, str(d)]
     for cand in (SCRIPT_DIR.parent / "yt-dlp", SCRIPT_DIR / "yt-dlp"):
         if cand.is_file():
             return [sys.executable, str(cand)]
@@ -106,18 +121,79 @@ def find_yt_dlp() -> list[str]:
     raise RuntimeError("yt-dlp not found! Place yt-dlp in ~/parking_ai/yt-dlp or install it.")
 
 
-def resolve_live_stream(lot: dict) -> tuple[str, dict[str, str], str]:
+def _terminate_proc_group(proc: subprocess.Popen | None) -> None:
+    """Ensure a subprocess and any child processes in its session are completely terminated."""
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+        return
+    except Exception:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def _run_cmd_clean(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Run a command in a dedicated process group and clean up the entire group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_proc_group(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise TimeoutError(f"Command timed out after {timeout:.1f}s") from exc
+
+
+def resolve_live_stream(lot: dict, deadline: float | None = None) -> tuple[str, dict[str, str], str]:
     """
     Resolve a parking lot's live page URL into (media_url, extra_headers, source_desc).
     Supports worldcam.live (base64 HLS) and tw.live / YouTube Live (via yt-dlp).
+    When deadline is set, enforces strict total wall-clock budget and kills timed-out subprocess groups.
     """
     url = lot["live_url"]
     host = urllib.parse.urlparse(url).netloc.lower()
 
+    def _rem_timeout(cap: float) -> float:
+        if deadline is None:
+            return cap
+        rem = deadline - time.monotonic()
+        if rem <= 0.8:
+            raise TimeoutError(f"Resolve deadline exceeded for {lot['key']}")
+        return max(0.8, min(cap, rem))
+
     # 1. WorldCam Live (Poland Lublin)
     if "worldcam.live" in host:
         req = urllib.request.Request(url, headers=HTTP_HEADERS)
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=_rem_timeout(15.0)) as resp:
             html = resp.read().decode("utf-8", errors="replace")
         m = re.search(r"playerSettings\s*=\s*(\{.*?\});", html)
         if not m:
@@ -136,7 +212,7 @@ def resolve_live_stream(lot: dict) -> tuple[str, dict[str, str], str]:
     if "tw.live" in host:
         try:
             req = urllib.request.Request(url, headers=HTTP_HEADERS)
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=_rem_timeout(10.0)) as resp:
                 html = resp.read().decode("utf-8", errors="replace")
             ym = re.search(r"youtube(?:-nocookie)?\.com/embed/([A-Za-z0-9_-]{11})", html)
             if ym:
@@ -147,6 +223,8 @@ def resolve_live_stream(lot: dict) -> tuple[str, dict[str, str], str]:
                     return m3u8_m.group(1).replace("&amp;", "&"), {}, url
                 if fallback_yt_id:
                     yt_url = f"https://www.youtube.com/watch?v={fallback_yt_id}"
+        except TimeoutError:
+            raise
         except Exception as exc:
             print(f"[LiveResolver] tw.live fetch error ({exc}); using fallback YT ID {fallback_yt_id}")
             if fallback_yt_id:
@@ -163,14 +241,1039 @@ def resolve_live_stream(lot: dict) -> tuple[str, dict[str, str], str]:
     last_err = ""
     for cmd in attempts:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            res = _run_cmd_clean(cmd, timeout=_rem_timeout(22.0 if deadline is not None else 30.0))
             if res.returncode == 0 and res.stdout.strip():
                 media_url = res.stdout.strip().splitlines()[0].strip()
                 return media_url, {}, yt_url
-            last_err = res.stderr.strip()[:300]
+            last_err = (res.stderr or "").strip()[:300]
+        except TimeoutError as exc:
+            last_err = str(exc)
+            if deadline is not None and (deadline - time.monotonic()) <= 2.0:
+                break
         except Exception as exc:
             last_err = str(exc)
     raise RuntimeError(f"yt-dlp failed for {yt_url}: {last_err}")
+
+
+class NpuArbiter:
+    """
+    Serializes KL730 NPU access across live dashboard and scheduled background inference.
+    Live dashboard frames always get priority so background stats never stall live FPS.
+    """
+
+    def __init__(self, backend: KneronPlusBackend):
+        self.backend = backend
+        self._lock = threading.Lock()
+        self._live_waiting = 0
+        self._live_wait_lock = threading.Lock()
+
+    def infer(self, padded: np.ndarray, is_live: bool = False):
+        if is_live:
+            with self._live_wait_lock:
+                self._live_waiting += 1
+            try:
+                with self._lock:
+                    return self.backend.infer_raw(padded)
+            finally:
+                with self._live_wait_lock:
+                    self._live_waiting -= 1
+
+        wait_until = time.monotonic() + 2.0
+        while time.monotonic() < wait_until:
+            with self._live_wait_lock:
+                if self._live_waiting == 0:
+                    break
+            time.sleep(0.01)
+        with self._lock:
+            return self.backend.infer_raw(padded)
+
+
+def is_dark_frame(frame_bgr: np.ndarray) -> tuple[bool, float, float]:
+    """
+    Dual-metric pitch-black frame filter matching collector.py:
+    downscale to 160x90 grayscale, ignore top ~15% rows (OSD banner),
+    flag dark if body_mean < 35 and body_p95 < 45.
+    """
+    gray = cv2.resize(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+    body = gray[14:, :].ravel()
+    body_mean = float(np.mean(body))
+    body_p95 = float(np.sort(body)[int(len(body) * 0.95)])
+    return (body_mean < 35.0 and body_p95 < 45.0), round(body_mean, 2), round(body_p95, 1)
+
+
+def _read_exact_with_deadline(pipe, size: int, deadline: float) -> bytes | None:
+    """Read exact byte count from pipe before deadline; returns None on EOF or timeout."""
+    chunks = []
+    remaining = size
+    fd = pipe.fileno()
+    while remaining > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], min(1.0, left))
+        if not rlist:
+            continue
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def capture_scheduled_frames(
+    lot: dict,
+    width: int = 1280,
+    height: int = 720,
+    count: int = 3,
+    deadline: float = 0.0,
+) -> list[np.ndarray]:
+    """
+    Capture up to `count` frames spaced ~1s apart from the lot's REAL live stream only.
+    Enforces strict per-lot deadline and terminates the ffmpeg process group cleanly.
+    """
+    media_url, extra_headers, _ = resolve_live_stream(lot, deadline=deadline)
+    rem = deadline - time.monotonic()
+    if rem <= 2.5:
+        raise TimeoutError(f"Insufficient time remaining after stream resolve ({rem:.1f}s)")
+
+    ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    rw_timeout_us = int(max(3_000_000, rem * 1_000_000))
+    live_start_idx = "-2" if "Referer" in extra_headers else "-1"
+    cmd = [
+        ffmpeg,
+        "-loglevel", "error",
+        "-threads", "2",
+        "-fflags", "nobuffer",
+        "-flags", "low_delay",
+        "-analyzeduration", "500000",
+        "-probesize", "500000",
+        "-live_start_index", live_start_idx,
+        "-rw_timeout", str(rw_timeout_us),
+    ]
+    hdr_lines = [f"User-Agent: {HTTP_HEADERS['User-Agent']}"]
+    for k, v in extra_headers.items():
+        hdr_lines.append(f"{k}: {v}")
+    cmd += [
+        "-headers", "\r\n".join(hdr_lines) + "\r\n",
+        "-i", media_url,
+        "-vf", f"fps=1,scale={width}:{height}",
+        "-frames:v", str(count),
+        "-f", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "pipe:1",
+    ]
+
+    frame_bytes = width * height * 3
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        bufsize=frame_bytes * 2,
+    )
+    watchdog = threading.Timer(max(0.5, deadline - time.monotonic()), _terminate_proc_group, args=(proc,))
+    watchdog.daemon = True
+    watchdog.start()
+
+    frames: list[np.ndarray] = []
+    stderr_tail = ""
+    try:
+        assert proc.stdout is not None
+        while len(frames) < count:
+            raw = _read_exact_with_deadline(proc.stdout, frame_bytes, deadline)
+            if raw is None or len(raw) != frame_bytes:
+                break
+            frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy())
+        if len(frames) < count and proc.stderr is not None:
+            try:
+                _terminate_proc_group(proc)
+                stderr_tail = proc.stderr.read().decode("utf-8", errors="replace").strip()[:250]
+            except Exception:
+                pass
+    finally:
+        watchdog.cancel()
+        _terminate_proc_group(proc)
+        for p in (proc.stdout, proc.stderr):
+            if p is not None:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+
+    if not frames:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"ffmpeg timed out for {lot['key']}")
+        raise RuntimeError(f"ffmpeg returned 0 frames for {lot['key']}: {stderr_tail or 'EOF'}")
+    return frames
+
+
+class ScheduledStatsWorker:
+    """
+    Sequentially captures & evaluates all 3 parking lots every 10 minutes on real live streams.
+    Persists latest stats in SQLite so counts survive reboots cleanly.
+    """
+
+    def __init__(
+        self,
+        npu_arbiter: NpuArbiter,
+        lots_by_key: dict[str, dict],
+        db_path: Path = DEFAULT_STATS_DB,
+        img_size: int = 640,
+        strides: list[int] = DEFAULT_STRIDES,
+        anchors_px: list[list[list[float]]] = DEFAULT_ANCHORS_PX,
+        nc: int = 1,
+        iou: float = 0.45,
+        interval_sec: float = 600.0,
+        init_delay_sec: float = 60.0,
+        on_lot_result=None,
+    ):
+        self.npu_arbiter = npu_arbiter
+        self.lots_by_key = lots_by_key
+        self.db_path = db_path
+        self.img_size = img_size
+        self.strides = strides
+        self.anchors_px = anchors_px
+        self.nc = nc
+        self.iou = iou
+        self.interval_sec = float(interval_sec)
+        self.init_delay_sec = float(init_delay_sec)
+        self.on_lot_result = on_lot_result
+
+        self._lock = threading.Lock()
+        self._db_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._stats_by_lot: dict[str, dict] = {}
+
+        self._init_db()
+        self._load_initial_stats()
+
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="ScheduledStatsWorker")
+        self._thread.start()
+
+    def _connect_db(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._db_lock:
+            conn = self._connect_db()
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS lot_latest_stats (
+                        lot_key TEXT PRIMARY KEY,
+                        lot_name TEXT NOT NULL,
+                        fetched_at TEXT,
+                        fetched_ts REAL,
+                        checked_at TEXT,
+                        checked_ts REAL,
+                        free_spots INTEGER,
+                        occupied_spots INTEGER,
+                        total_spots INTEGER NOT NULL,
+                        vehicles_detected INTEGER,
+                        status TEXT NOT NULL,
+                        error_msg TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS lot_stats_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        lot_key TEXT NOT NULL,
+                        checked_at TEXT NOT NULL,
+                        checked_ts REAL NOT NULL,
+                        fetched_at TEXT,
+                        free_spots INTEGER,
+                        occupied_spots INTEGER,
+                        total_spots INTEGER NOT NULL,
+                        vehicles_detected INTEGER,
+                        frames_ok INTEGER NOT NULL DEFAULT 0,
+                        frames_dark INTEGER NOT NULL DEFAULT 0,
+                        duration_ms INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        error_msg TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _load_initial_stats(self) -> None:
+        loaded: dict[str, dict] = {}
+        with self._db_lock:
+            conn = self._connect_db()
+            try:
+                rows = conn.execute("SELECT * FROM lot_latest_stats").fetchall()
+                for row in rows:
+                    loaded[row["lot_key"]] = dict(row)
+            finally:
+                conn.close()
+
+        with self._lock:
+            for cfg in LOT_CONFIGS:
+                key = cfg["key"]
+                total = len(self.lots_by_key[key]["spots"])
+                row = loaded.get(key)
+                if row is not None:
+                    self._stats_by_lot[key] = {
+                        "lot_key": key,
+                        "lot_label": cfg["label"],
+                        "lot_name": cfg["full_name"],
+                        "fetched_at": row["fetched_at"],
+                        "fetched_ts": row["fetched_ts"],
+                        "checked_at": row["checked_at"],
+                        "checked_ts": row["checked_ts"],
+                        "free_spots": row["free_spots"],
+                        "occupied_spots": row["occupied_spots"],
+                        "total_spots": total,
+                        "vehicles_detected": row["vehicles_detected"],
+                        "status": row["status"],
+                        "error_msg": row["error_msg"] or "",
+                    }
+                else:
+                    self._stats_by_lot[key] = {
+                        "lot_key": key,
+                        "lot_label": cfg["label"],
+                        "lot_name": cfg["full_name"],
+                        "fetched_at": None,
+                        "fetched_ts": None,
+                        "checked_at": None,
+                        "checked_ts": None,
+                        "free_spots": None,
+                        "occupied_spots": None,
+                        "total_spots": total,
+                        "vehicles_detected": None,
+                        "status": "尚無資料",
+                        "error_msg": "",
+                    }
+
+    def _save_lot_record(self, rec: dict, frames_ok: int, frames_dark: int, duration_ms: int) -> None:
+        with self._db_lock:
+            conn = self._connect_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO lot_latest_stats (
+                        lot_key, lot_name, fetched_at, fetched_ts, checked_at, checked_ts,
+                        free_spots, occupied_spots, total_spots, vehicles_detected, status, error_msg
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(lot_key) DO UPDATE SET
+                        lot_name=excluded.lot_name,
+                        fetched_at=excluded.fetched_at,
+                        fetched_ts=excluded.fetched_ts,
+                        checked_at=excluded.checked_at,
+                        checked_ts=excluded.checked_ts,
+                        free_spots=excluded.free_spots,
+                        occupied_spots=excluded.occupied_spots,
+                        total_spots=excluded.total_spots,
+                        vehicles_detected=excluded.vehicles_detected,
+                        status=excluded.status,
+                        error_msg=excluded.error_msg
+                    """,
+                    (
+                        rec["lot_key"],
+                        rec["lot_name"],
+                        rec["fetched_at"],
+                        rec["fetched_ts"],
+                        rec["checked_at"],
+                        rec["checked_ts"],
+                        rec["free_spots"],
+                        rec["occupied_spots"],
+                        rec["total_spots"],
+                        rec["vehicles_detected"],
+                        rec["status"],
+                        rec["error_msg"],
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO lot_stats_history (
+                        lot_key, checked_at, checked_ts, fetched_at,
+                        free_spots, occupied_spots, total_spots, vehicles_detected,
+                        frames_ok, frames_dark, duration_ms, status, error_msg
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec["lot_key"],
+                        rec["checked_at"],
+                        rec["checked_ts"],
+                        rec["fetched_at"],
+                        rec["free_spots"],
+                        rec["occupied_spots"],
+                        rec["total_spots"],
+                        rec["vehicles_detected"],
+                        frames_ok,
+                        frames_dark,
+                        duration_ms,
+                        rec["status"],
+                        rec["error_msg"],
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_snapshot(self) -> list[dict]:
+        now_ts = time.time()
+        with self._lock:
+            out = []
+            for cfg in LOT_CONFIGS:
+                rec = dict(self._stats_by_lot[cfg["key"]])
+                fts = rec.get("fetched_ts")
+                if fts is not None:
+                    age_min = max(0, int((now_ts - float(fts)) // 60))
+                    is_stale = (now_ts - float(fts)) > 1200.0
+                else:
+                    age_min = None
+                    is_stale = False
+                rec["age_minutes"] = age_min
+                rec["is_stale"] = is_stale
+                out.append(rec)
+            return out
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _run_loop(self) -> None:
+        if self.init_delay_sec > 0:
+            if self._stop_event.wait(self.init_delay_sec):
+                return
+        while not self._stop_event.is_set():
+            round_t0 = time.monotonic()
+            for cfg in LOT_CONFIGS:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    self._process_single_lot(cfg["key"])
+                except Exception as exc:
+                    print(f"[ScheduledStats] Unexpected error on {cfg['key']}: {exc}", flush=True)
+            elapsed = time.monotonic() - round_t0
+            wait_sec = max(5.0, self.interval_sec - elapsed)
+            if self._stop_event.wait(wait_sec):
+                break
+
+    def _process_single_lot(self, lot_key: str) -> None:
+        lot = self.lots_by_key[lot_key]
+        spots = lot["spots"]
+        total_spots = len(spots)
+        timeout_sec = LOT_TIMEOUT_SEC.get(lot_key, 30.0)
+        t0 = time.monotonic()
+        deadline = t0 + timeout_sec
+
+        with self._lock:
+            prev = dict(self._stats_by_lot[lot_key])
+
+        now_epoch = time.time()
+        checked_at = datetime.fromtimestamp(now_epoch, TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        frames_ok = 0
+        frames_dark = 0
+
+        try:
+            frames = capture_scheduled_frames(lot, width=1280, height=720, count=3, deadline=deadline)
+            bright_frames: list[np.ndarray] = []
+            dark_stats: list[tuple[float, float]] = []
+            for f in frames:
+                dark, b_mean, b_p95 = is_dark_frame(f)
+                if dark:
+                    frames_dark += 1
+                    dark_stats.append((b_mean, b_p95))
+                else:
+                    bright_frames.append(f)
+            frames_ok = len(bright_frames)
+
+            if not bright_frames or frames_dark > frames_ok:
+                err_detail = (
+                    f"dark frames {frames_dark}/{len(frames)} "
+                    f"(mean/p95={dark_stats[-1][0]}/{dark_stats[-1][1]})"
+                    if dark_stats
+                    else "dark frames"
+                )
+                rec = {
+                    **prev,
+                    "checked_at": checked_at,
+                    "checked_ts": now_epoch,
+                    "total_spots": total_spots,
+                    "status": "畫面過暗，無法判斷",
+                    "error_msg": err_detail,
+                }
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                with self._lock:
+                    self._stats_by_lot[lot_key] = rec
+                self._save_lot_record(rec, frames_ok, frames_dark, dur_ms)
+                print(
+                    f"[ScheduledStats] {lot_key}: 畫面過暗，無法判斷 ({err_detail}, {dur_ms}ms)",
+                    flush=True,
+                )
+                if self.on_lot_result is not None:
+                    self.on_lot_result(lot_key, "dark", rec)
+                return
+
+            per_frame_res: list[list[dict]] = []
+            veh_counts: list[int] = []
+            for f in bright_frames:
+                h, w = f.shape[:2]
+                padded, ratio, pad = letterbox_bgr(f, self.img_size)
+                raw_outs, _, _ = self.npu_arbiter.infer(padded, is_live=False)
+                vehs = decode_yolov7_raw_outputs(
+                    raw_outs,
+                    self.strides,
+                    self.anchors_px,
+                    (h, w),
+                    ratio,
+                    pad,
+                    nc=self.nc,
+                    conf_thres=SCHEDULED_CONF_THRES,
+                    iou_thres=self.iou,
+                )
+                sr = match_vehicles_to_rois(spots, vehs, w, h)
+                per_frame_res.append(sr)
+                veh_counts.append(len(vehs))
+
+            n_valid = len(per_frame_res)
+            occ_spots = 0
+            for idx in range(total_spots):
+                occ_votes = sum(1 for sr in per_frame_res if sr[idx]["occupied"])
+                if occ_votes * 2 > n_valid:
+                    occ_spots += 1
+            free_spots = total_spots - occ_spots
+            avg_vehs = int(round(sum(veh_counts) / max(len(veh_counts), 1)))
+
+            done_epoch = time.time()
+            done_at = datetime.fromtimestamp(done_epoch, TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            rec = {
+                "lot_key": lot_key,
+                "lot_label": lot["label"],
+                "lot_name": lot["full_name"],
+                "fetched_at": done_at,
+                "fetched_ts": done_epoch,
+                "checked_at": done_at,
+                "checked_ts": done_epoch,
+                "free_spots": free_spots,
+                "occupied_spots": occ_spots,
+                "total_spots": total_spots,
+                "vehicles_detected": avg_vehs,
+                "status": "正常",
+                "error_msg": "",
+            }
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            with self._lock:
+                self._stats_by_lot[lot_key] = rec
+            self._save_lot_record(rec, frames_ok, frames_dark, dur_ms)
+            print(
+                f"[ScheduledStats] {lot_key}: free={free_spots}/{total_spots} "
+                f"occ={occ_spots} veh={avg_vehs} frames={n_valid} ({dur_ms}ms)",
+                flush=True,
+            )
+            if self.on_lot_result is not None:
+                self.on_lot_result(lot_key, "ok", rec)
+
+        except Exception as exc:
+            has_prev = prev.get("free_spots") is not None and prev.get("fetched_at") is not None
+            status_txt = "連線失敗，顯示上次結果" if has_prev else "尚無資料"
+            err_msg = str(exc)[:240]
+            rec = {
+                **prev,
+                "checked_at": checked_at,
+                "checked_ts": now_epoch,
+                "total_spots": total_spots,
+                "status": status_txt,
+                "error_msg": err_msg,
+            }
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            with self._lock:
+                self._stats_by_lot[lot_key] = rec
+            self._save_lot_record(rec, frames_ok, frames_dark, dur_ms)
+            print(f"[ScheduledStats] {lot_key}: {status_txt} ({err_msg}, {dur_ms}ms)", flush=True)
+            if self.on_lot_result is not None:
+                self.on_lot_result(lot_key, "fail", rec)
+
+
+class LinePushClient:
+    """
+    Outbound-only LINE Messaging API push client.
+    Reads LINE_CHANNEL_ACCESS_TOKEN and LINE_TO from a chmod-600 env file;
+    never exposes tokens or recipient IDs in web responses, API outputs, or logs.
+    """
+
+    def __init__(self, config_path: Path = DEFAULT_LINE_CONFIG, cooldown_sec: float = LINE_COOLDOWN_SEC):
+        self.config_path = config_path
+        self.cooldown_sec = float(cooldown_sec)
+        self._lock = threading.Lock()
+        self._token = ""
+        self._recipients: list[str] = []
+        self._last_mtime: float | None = None
+
+        self._in_flight = False
+        self._last_trigger_ts = 0.0
+        self._state = "idle"  # idle | sending | sent | error
+        self._message = ""
+        self._last_sent_at = ""
+        self._reload_if_changed()
+
+    def _reload_if_changed(self) -> None:
+        try:
+            st = self.config_path.stat()
+            mtime = st.st_mtime
+        except OSError:
+            with self._lock:
+                self._token = ""
+                self._recipients = []
+                self._last_mtime = None
+            return
+
+        with self._lock:
+            if self._last_mtime == mtime:
+                return
+
+        token = ""
+        recipients: list[str] = []
+        try:
+            for raw_line in self.config_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                    v = v[1:-1].strip()
+                if k == "LINE_CHANNEL_ACCESS_TOKEN":
+                    token = v
+                elif k == "LINE_TO":
+                    recipients = [x.strip() for x in v.split(",") if x.strip()]
+        except Exception:
+            token = ""
+            recipients = []
+
+        with self._lock:
+            self._token = token
+            self._recipients = recipients
+            self._last_mtime = mtime
+
+    def is_configured(self) -> bool:
+        self._reload_if_changed()
+        with self._lock:
+            return bool(self._token and self._recipients)
+
+    def get_status(self) -> dict:
+        self._reload_if_changed()
+        now = time.time()
+        with self._lock:
+            configured = bool(self._token and self._recipients)
+            cd_rem = max(0.0, self.cooldown_sec - (now - self._last_trigger_ts)) if self._last_trigger_ts > 0 else 0.0
+            return {
+                "configured": configured,
+                "recipient_count": len(self._recipients) if configured else 0,
+                "state": self._state if configured else "unconfigured",
+                "message": self._message if configured else "尚未設定 LINE",
+                "cooldown_remaining": int(cd_rem + 0.999) if cd_rem > 0 else 0,
+                "last_sent_at": self._last_sent_at,
+            }
+
+    @staticmethod
+    def format_live_message(telemetry: dict) -> str:
+        lot_name = telemetry["lot_name"]
+        free = int(telemetry["free_spots"])
+        total = int(telemetry["total_spots"])
+        occ = int(telemetry["occupied_spots"])
+        pct = int(round(100.0 * occ / max(total, 1)))
+        source = "LIVE 即時直播" if telemetry.get("frame_mode") == "live" else "備援影片（非即時）"
+        ts_str = datetime.now(TAIPEI_TZ).strftime("%Y/%m/%d %H:%M")
+        return (
+            f"🅿️ {lot_name}\n"
+            f"空位 {free} / {total}（使用率 {pct}%）\n"
+            f"資料來源：{source}\n"
+            f"時間：{ts_str}（台灣時間）"
+        )
+
+    def push_text(self, text: str) -> tuple[bool, str]:
+        """Synchronously send push message to all configured recipients (timeout 10s, no retry)."""
+        self._reload_if_changed()
+        with self._lock:
+            token = self._token
+            recipients = list(self._recipients)
+        if not token or not recipients:
+            return False, "尚未設定 LINE"
+
+        for to_id in recipients:
+            payload = json.dumps(
+                {"to": to_id, "messages": [{"type": "text", "text": text}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                LINE_PUSH_URL,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=LINE_TIMEOUT_SEC) as resp:
+                    if 200 <= resp.status < 300:
+                        continue
+                    return False, f"LINE API 錯誤（HTTP {resp.status}）"
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                if code == 401:
+                    return False, "token 錯誤（HTTP 401）"
+                if code == 400:
+                    return False, "收件人錯誤（HTTP 400）"
+                if code == 429:
+                    return False, "額度或頻率超限（HTTP 429）"
+                return False, f"LINE API 錯誤（HTTP {code}）"
+            except (urllib.error.URLError, TimeoutError, OSError):
+                return False, "無法連線（網路中斷或逾時）"
+            except Exception:
+                return False, "傳送發生未預期錯誤"
+        return True, "已送出"
+
+    def send_current_async(self, telemetry: dict) -> dict:
+        self._reload_if_changed()
+        now = time.time()
+        with self._lock:
+            if not (self._token and self._recipients):
+                return {"ok": False, "state": "unconfigured", "message": "尚未設定 LINE"}
+            if self._in_flight:
+                return {"ok": False, "state": "sending", "message": "傳送中，請稍候"}
+            cd_rem = self.cooldown_sec - (now - self._last_trigger_ts) if self._last_trigger_ts > 0 else 0.0
+            if cd_rem > 0:
+                sec = int(cd_rem + 0.999)
+                return {"ok": False, "state": "cooldown", "message": f"冷卻中，請於 {sec} 秒後再試"}
+
+            if (
+                telemetry.get("frames_processed", 0) <= 0
+                or telemetry.get("is_switching", True)
+                or telemetry.get("frame_mode") not in ("live", "backup")
+            ):
+                self._state = "error"
+                self._message = "尚無有效畫面，無法傳送"
+                return {"ok": False, "state": "error", "message": "尚無有效畫面，無法傳送"}
+
+            msg_text = self.format_live_message(telemetry)
+            lot_key = telemetry.get("lot_key", "")
+            mode = telemetry.get("frame_mode", "")
+            self._in_flight = True
+            self._last_trigger_ts = now
+            self._state = "sending"
+            self._message = "傳送中..."
+
+        def _worker():
+            ok, reason = self.push_text(msg_text)
+            ts_hhmmss = datetime.now(TAIPEI_TZ).strftime("%H:%M:%S")
+            with self._lock:
+                self._in_flight = False
+                if ok:
+                    self._state = "sent"
+                    self._message = f"已送出（{ts_hhmmss}）"
+                    self._last_sent_at = ts_hhmmss
+                    print(f"[LINE] Push sent: lot={lot_key} mode={mode}", flush=True)
+                else:
+                    self._state = "error"
+                    self._message = f"傳送失敗：{reason}"
+                    print(f"[LINE] Push failed: lot={lot_key} mode={mode} reason={reason}", flush=True)
+
+        threading.Thread(target=_worker, daemon=True, name="LinePushThread").start()
+        return {"ok": True, "state": "sending", "message": "傳送中..."}
+
+
+class AutoAlertManager:
+    """
+    Stage 3 state-change auto LINE alert manager (OFF by default; enabled via --enable-line-alerts).
+    Driven by ScheduledStatsWorker results:
+      - nearly_full: free ratio <= alert_full_pct (default 10%)
+      - recover: from nearly_full back to free ratio >= alert_recover_pct (default 20%)
+      - offline: consecutive fetch failures >= alert_fail_streak (default 3)
+      - online: connection recovers after offline
+    Dark frames & fallback results NEVER trigger nearly_full/recover alerts.
+    First result per lot after startup only establishes/aligns baseline without sending.
+    Alert states, per-type cooldown timestamps, and daily counts persist in SQLite across reboots.
+    """
+
+    def __init__(
+        self,
+        db_path: Path,
+        line_client: LinePushClient | None,
+        enabled: bool = False,
+        full_pct: float = 10.0,
+        recover_pct: float = 20.0,
+        fail_streak: int = 3,
+        cooldown_min: float = 30.0,
+        daily_limit: int = 5,
+    ):
+        self.db_path = db_path
+        self.line_client = line_client
+        self.enabled = bool(enabled)
+        self.full_pct = float(full_pct)
+        self.recover_pct = float(recover_pct)
+        self.fail_streak = max(1, int(fail_streak))
+        self.cooldown_sec = max(0.0, float(cooldown_min) * 60.0)
+        self.daily_limit = max(0, int(daily_limit))
+
+        self._lock = threading.Lock()
+        self._seen_first_round: set[str] = set()
+        self._init_db()
+
+    def _connect_db(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect_db()
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS alert_state (
+                        lot_key TEXT PRIMARY KEY,
+                        occ_state TEXT NOT NULL DEFAULT 'normal',
+                        conn_state TEXT NOT NULL DEFAULT 'online',
+                        consec_failures INTEGER NOT NULL DEFAULT 0,
+                        last_alert_full_ts REAL,
+                        last_alert_recover_ts REAL,
+                        last_alert_offline_ts REAL,
+                        last_alert_online_ts REAL,
+                        updated_at TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS alert_daily_usage (
+                        date_tw TEXT PRIMARY KEY,
+                        sent_count INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _load_lot_state(self, conn: sqlite3.Connection, lot_key: str) -> dict:
+        row = conn.execute("SELECT * FROM alert_state WHERE lot_key = ?", (lot_key,)).fetchone()
+        if row is not None:
+            return dict(row)
+        return {
+            "lot_key": lot_key,
+            "occ_state": "normal",
+            "conn_state": "online",
+            "consec_failures": 0,
+            "last_alert_full_ts": None,
+            "last_alert_recover_ts": None,
+            "last_alert_offline_ts": None,
+            "last_alert_online_ts": None,
+            "updated_at": None,
+        }
+
+    def _save_lot_state(self, conn: sqlite3.Connection, st: dict) -> None:
+        conn.execute(
+            """
+            INSERT INTO alert_state (
+                lot_key, occ_state, conn_state, consec_failures,
+                last_alert_full_ts, last_alert_recover_ts,
+                last_alert_offline_ts, last_alert_online_ts, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lot_key) DO UPDATE SET
+                occ_state=excluded.occ_state,
+                conn_state=excluded.conn_state,
+                consec_failures=excluded.consec_failures,
+                last_alert_full_ts=excluded.last_alert_full_ts,
+                last_alert_recover_ts=excluded.last_alert_recover_ts,
+                last_alert_offline_ts=excluded.last_alert_offline_ts,
+                last_alert_online_ts=excluded.last_alert_online_ts,
+                updated_at=excluded.updated_at
+            """,
+            (
+                st["lot_key"],
+                st["occ_state"],
+                st["conn_state"],
+                st["consec_failures"],
+                st["last_alert_full_ts"],
+                st["last_alert_recover_ts"],
+                st["last_alert_offline_ts"],
+                st["last_alert_online_ts"],
+                st["updated_at"],
+            ),
+        )
+
+    def _get_daily_sent(self, conn: sqlite3.Connection, date_tw: str) -> int:
+        row = conn.execute("SELECT sent_count FROM alert_daily_usage WHERE date_tw = ?", (date_tw,)).fetchone()
+        return int(row["sent_count"]) if row is not None else 0
+
+    def _inc_daily_sent(self, conn: sqlite3.Connection, date_tw: str, delta: int = 1) -> None:
+        conn.execute(
+            """
+            INSERT INTO alert_daily_usage (date_tw, sent_count) VALUES (?, ?)
+            ON CONFLICT(date_tw) DO UPDATE SET sent_count = sent_count + ?
+            """,
+            (date_tw, delta, delta),
+        )
+
+    def _format_alert_message(self, alert_type: str, rec: dict, now_dt: datetime) -> str:
+        lot_name = rec.get("lot_name") or rec.get("lot_key", "")
+        ts_str = now_dt.strftime("%Y/%m/%d %H:%M")
+        free = rec.get("free_spots")
+        total = rec.get("total_spots", 0)
+        if alert_type == "full":
+            occ = int(rec.get("occupied_spots", 0))
+            pct = int(round(100.0 * occ / max(int(total), 1)))
+            return (
+                f"⚠️【車位快滿通知】\n"
+                f"🅿️ {lot_name}\n"
+                f"空位 {free} / {total}（使用率 {pct}%）\n"
+                f"資料來源：定時統計（LIVE 即時直播）\n"
+                f"時間：{ts_str}（台灣時間）"
+            )
+        if alert_type == "recover":
+            occ = int(rec.get("occupied_spots", 0))
+            pct = int(round(100.0 * occ / max(int(total), 1)))
+            return (
+                f"✅【空位恢復通知】\n"
+                f"🅿️ {lot_name}\n"
+                f"空位 {free} / {total}（使用率 {pct}%）\n"
+                f"資料來源：定時統計（LIVE 即時直播）\n"
+                f"時間：{ts_str}（台灣時間）"
+            )
+        if alert_type == "offline":
+            return (
+                f"🚨【連線異常通知】\n"
+                f"🅿️ {lot_name}\n"
+                f"已連續 {self.fail_streak} 次無法取得即時直播畫面。\n"
+                f"時間：{ts_str}（台灣時間）"
+            )
+        return (
+            f"✅【連線恢復通知】\n"
+            f"🅿️ {lot_name}\n"
+            f"即時直播串流已恢復連線（目前狀態：{rec.get('status', '正常')}）。\n"
+            f"時間：{ts_str}（台灣時間）"
+        )
+
+    def evaluate_lot_result(
+        self,
+        lot_key: str,
+        outcome_type: str,
+        rec: dict,
+        now_ts: float | None = None,
+        dispatch_fn=None,
+    ) -> list[dict]:
+        """
+        Evaluate a scheduled stats result and dispatch state-change alerts when enabled.
+        Returns a list of triggered alert dicts (for logging & deterministic unit testing).
+        """
+        if now_ts is None:
+            now_ts = time.time()
+        now_dt = datetime.fromtimestamp(now_ts, TAIPEI_TZ)
+        date_tw = now_dt.strftime("%Y-%m-%d")
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        to_dispatch: list[dict] = []
+        with self._lock:
+            conn = self._connect_db()
+            try:
+                st = self._load_lot_state(conn, lot_key)
+                is_first = lot_key not in self._seen_first_round
+                if is_first:
+                    self._seen_first_round.add(lot_key)
+
+                candidates: list[str] = []
+
+                if is_first:
+                    # First result after startup ONLY establishes/aligns baseline; NEVER sends.
+                    if outcome_type == "ok" and rec.get("free_spots") is not None and rec.get("total_spots"):
+                        free_pct = 100.0 * float(rec["free_spots"]) / max(float(rec["total_spots"]), 1.0)
+                        if free_pct <= self.full_pct:
+                            st["occ_state"] = "nearly_full"
+                        elif free_pct >= self.recover_pct:
+                            st["occ_state"] = "normal"
+                        st["consec_failures"] = 0
+                        st["conn_state"] = "online"
+                    elif outcome_type == "dark":
+                        st["consec_failures"] = 0
+                        st["conn_state"] = "online"
+                    elif outcome_type == "fail":
+                        st["consec_failures"] = int(st["consec_failures"]) + 1
+                        if st["consec_failures"] >= self.fail_streak:
+                            st["conn_state"] = "offline"
+                else:
+                    if outcome_type == "fail":
+                        st["consec_failures"] = int(st["consec_failures"]) + 1
+                        if st["conn_state"] != "offline" and st["consec_failures"] >= self.fail_streak:
+                            st["conn_state"] = "offline"
+                            candidates.append("offline")
+                    elif outcome_type == "dark":
+                        # Dark frames NEVER trigger nearly_full / recover; they DO confirm stream connectivity.
+                        st["consec_failures"] = 0
+                        if st["conn_state"] == "offline":
+                            st["conn_state"] = "online"
+                            candidates.append("online")
+                    elif outcome_type == "ok":
+                        st["consec_failures"] = 0
+                        if st["conn_state"] == "offline":
+                            st["conn_state"] = "online"
+                            candidates.append("online")
+                        if rec.get("free_spots") is not None and rec.get("total_spots"):
+                            free_pct = 100.0 * float(rec["free_spots"]) / max(float(rec["total_spots"]), 1.0)
+                            if st["occ_state"] == "normal" and free_pct <= self.full_pct:
+                                st["occ_state"] = "nearly_full"
+                                candidates.append("full")
+                            elif st["occ_state"] == "nearly_full" and free_pct >= self.recover_pct:
+                                st["occ_state"] = "normal"
+                                candidates.append("recover")
+
+                col_map = {
+                    "full": "last_alert_full_ts",
+                    "recover": "last_alert_recover_ts",
+                    "offline": "last_alert_offline_ts",
+                    "online": "last_alert_online_ts",
+                }
+                daily_sent = self._get_daily_sent(conn, date_tw)
+                for alert_type in candidates:
+                    if not self.enabled:
+                        continue
+                    last_ts = st.get(col_map[alert_type])
+                    if last_ts is not None and (now_ts - float(last_ts)) < self.cooldown_sec:
+                        print(f"[AutoAlert] Suppressed {lot_key}:{alert_type} (cooldown)", flush=True)
+                        continue
+                    if daily_sent >= self.daily_limit:
+                        print(f"[AutoAlert] Suppressed {lot_key}:{alert_type} (daily limit {self.daily_limit})", flush=True)
+                        continue
+                    if dispatch_fn is None and (self.line_client is None or not self.line_client.is_configured()):
+                        print(f"[AutoAlert] Skipped {lot_key}:{alert_type} (LINE not configured)", flush=True)
+                        continue
+
+                    msg = self._format_alert_message(alert_type, rec, now_dt)
+                    st[col_map[alert_type]] = now_ts
+                    daily_sent += 1
+                    self._inc_daily_sent(conn, date_tw, 1)
+                    to_dispatch.append({"lot_key": lot_key, "type": alert_type, "message": msg})
+
+                st["updated_at"] = now_str
+                self._save_lot_state(conn, st)
+                conn.commit()
+            finally:
+                conn.close()
+
+        for item in to_dispatch:
+            if dispatch_fn is not None:
+                dispatch_fn(item)
+            elif self.line_client is not None:
+                def _send_bg(it=item):
+                    ok, reason = self.line_client.push_text(it["message"])
+                    print(
+                        f"[AutoAlert] Dispatched {it['lot_key']}:{it['type']} ok={ok} reason={reason}",
+                        flush=True,
+                    )
+                threading.Thread(target=_send_bg, daemon=True, name="AutoAlertPush").start()
+
+        return to_dispatch
 
 
 class MultiLotFrameGrabber:
@@ -475,6 +1578,9 @@ class LiveInferenceEngine:
         backend: KneronPlusBackend,
         grabber: MultiLotFrameGrabber,
         lots_by_key: dict[str, dict],
+        npu_arbiter: NpuArbiter | None = None,
+        stats_worker: ScheduledStatsWorker | None = None,
+        line_client: LinePushClient | None = None,
         img_size: int = 640,
         strides: list[int] = DEFAULT_STRIDES,
         anchors_px: list[list[list[float]]] = DEFAULT_ANCHORS_PX,
@@ -486,6 +1592,9 @@ class LiveInferenceEngine:
         show_boxes: bool = False,
     ):
         self.backend = backend
+        self.npu_arbiter = npu_arbiter or NpuArbiter(backend)
+        self.stats_worker = stats_worker
+        self.line_client = line_client
         self.grabber = grabber
         self.lots_by_key = lots_by_key
         self.img_size = img_size
@@ -524,6 +1633,7 @@ class LiveInferenceEngine:
             "show_boxes": self.show_boxes,
             "kp_mode": backend.kp_mode,
             "frames_processed": 0,
+            "frame_mode": "",
             "updated_at": "",
         }
         self._last_lot_mode = None
@@ -553,6 +1663,18 @@ class LiveInferenceEngine:
             }
             for cfg in LOT_CONFIGS
         ]
+        data["is_switching"] = (
+            data.get("frames_processed", 0) == 0
+            or data.get("lot_key") != data.get("requested_lot")
+            or data.get("frame_mode") != data.get("requested_mode")
+        )
+        data["scheduled_stats_enabled"] = self.stats_worker is not None
+        data["scheduled_stats"] = self.stats_worker.get_snapshot() if self.stats_worker is not None else []
+        data["line"] = (
+            self.line_client.get_status()
+            if self.line_client is not None
+            else {"configured": False, "recipient_count": 0, "state": "unconfigured", "message": "尚未設定 LINE", "cooldown_remaining": 0, "last_sent_at": ""}
+        )
         return data
 
     def get_latest_jpeg(self, last_seq: int = -1, timeout: float = 2.0) -> tuple[bytes | None, int]:
@@ -595,7 +1717,7 @@ class LiveInferenceEngine:
             padded, ratio, pad = letterbox_bgr(frame, self.img_size)
             pre_ms = (time.perf_counter() - t0) * 1000.0
 
-            raw_outs, pack_ms, npu_ms = self.backend.infer_raw(padded)
+            raw_outs, pack_ms, npu_ms = self.npu_arbiter.infer(padded, is_live=True)
 
             t_post = time.perf_counter()
             vehs = decode_yolov7_raw_outputs(
@@ -654,6 +1776,7 @@ class LiveInferenceEngine:
                     "show_boxes": show_boxes,
                     "kp_mode": self.backend.kp_mode,
                     "frames_processed": frames_processed,
+                    "frame_mode": mode,
                     "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 self._cond.notify_all()
@@ -684,19 +1807,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", sans-serif;
     min-height: 100vh;
-    padding: 12px 18px 16px;
+    padding: 8px 16px 10px;
   }
-  .wrap { max-width: 1460px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .wrap { max-width: 1460px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
   /* === TOP SECTION: REAL-TIME OCCUPANCY KPIs + LOT SWITCHER === */
   .top-panel {
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 14px;
-    padding: 12px 16px;
+    padding: 10px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     box-shadow: 0 6px 24px rgba(0,0,0,0.35);
   }
   .stats-row {
@@ -765,8 +1888,105 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
   .dot.backup { background: var(--blue); box-shadow: 0 0 8px var(--blue); }
 
+  /* === SCHEDULED STATS STRIP (DISTINCT FROM TOP LIVE KPI) === */
+  .sched-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed #1c2a44;
+  }
+  .sched-head {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--blue);
+    background: rgba(56,189,248,0.12);
+    border: 1px solid rgba(56,189,248,0.3);
+    border-radius: 7px;
+    padding: 4px 8px;
+    white-space: nowrap;
+  }
+  .sched-list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    flex: 1;
+  }
+  .sched-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--card2);
+    border: 1px solid #1e2e4a;
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .sched-card.stale {
+    border-color: rgba(245,158,11,0.45);
+    background: rgba(120,53,15,0.16);
+  }
+  .sched-card.stale .sched-main,
+  .sched-card.stale .sched-meta {
+    color: #cbd5e1;
+  }
+  .sched-card.nodata {
+    border-color: #27344d;
+    opacity: 0.85;
+  }
+  .sched-left {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .sched-lot { font-weight: 700; color: #e2e8f0; }
+  .sched-main { font-weight: 800; color: var(--green); font-variant-numeric: tabular-nums; }
+  .sched-card.nodata .sched-main { color: var(--muted); }
+  .sched-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .sched-meta { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .sched-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(34,197,94,0.16);
+    color: #86efac;
+    border: 1px solid rgba(34,197,94,0.3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 155px;
+  }
+  .sched-badge.warn {
+    background: rgba(245,158,11,0.18);
+    color: #fcd34d;
+    border-color: rgba(245,158,11,0.38);
+  }
+  .sched-badge.dark {
+    background: rgba(100,116,139,0.25);
+    color: #cbd5e1;
+    border-color: rgba(148,163,184,0.35);
+  }
+  .sched-badge.muted {
+    background: rgba(51,65,85,0.45);
+    color: #94a3b8;
+    border-color: rgba(71,85,105,0.5);
+  }
+
   /* === CENTER SECTION: FULL-WIDTH HERO LIVE VIDEO === */
   .video-card {
+    position: relative;
+    min-height: 260px;
     background: #04070e;
     border: 1px solid var(--border);
     border-radius: 14px;
@@ -775,12 +1995,39 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .video-card img {
     width: 100%;
-    max-height: 67vh;
+    max-height: 60vh;
     display: block;
     object-fit: contain;
     background: #03060c;
     margin: 0 auto;
   }
+  .video-loading {
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(5, 11, 22, 0.80);
+    backdrop-filter: blur(4px);
+    z-index: 10;
+    padding: 20px;
+    text-align: center;
+  }
+  .video-loading.show { display: flex; }
+  .spinner {
+    width: 46px;
+    height: 46px;
+    border: 4px solid rgba(56, 189, 248, 0.22);
+    border-top-color: var(--blue);
+    border-radius: 50%;
+    animation: spin 0.85s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .loading-title { font-size: 18px; font-weight: 800; color: #f8fafc; }
+  .loading-sub { font-size: 14px; color: var(--blue); font-weight: 600; max-width: 560px; }
+  .loading-elapsed { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
   /* === BOTTOM SECTION: COMPACT KL730 TELEMETRY + CONTROLS === */
   .bottom-bar {
@@ -817,6 +2064,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .ctrl-btn.live-on { background: #14532d; border-color: #22c55e; color: #dcfce7; }
   .ctrl-btn.backup-on { background: #0c4a6e; border-color: #38bdf8; color: #e0f2fe; }
   .ctrl-btn.box-on { background: #713f12; border-color: #f59e0b; color: #fef3c7; }
+  .ctrl-btn.line-btn { background: #064e3b; border-color: #10b981; color: #d1fae5; }
+  .ctrl-btn.line-btn:hover:not(:disabled) { background: #065f46; }
+  .ctrl-btn:disabled { opacity: 0.52; cursor: not-allowed; }
+  .line-status {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .line-status.ok { color: #86efac; }
+  .line-status.err { color: #fca5a5; }
+  .line-status.busy { color: var(--blue); }
 
   .conf-wrap {
     display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
@@ -875,11 +2137,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span id="status-text">連線中...</span>
       </div>
     </div>
+
+    <div class="sched-strip" id="sched-strip" style="display:none">
+      <span class="sched-head" title="每 10 分鐘依序對三場真實直播取 3 張影格多數決統計，與上方即時看板數字獨立">定時統計</span>
+      <div class="sched-list" id="sched-list"></div>
+    </div>
   </section>
 
   <!-- CENTER: LARGE LIVE VIDEO -->
   <section class="video-card">
     <img id="stream-img" src="/stream.mjpg" alt="KNEO Pi Live Stream">
+    <div class="video-loading" id="video-loading">
+      <div class="spinner"></div>
+      <div class="loading-title" id="loading-title">正在切換影像來源...</div>
+      <div class="loading-sub" id="loading-sub">連線與解析串流中，請稍候</div>
+      <div class="loading-elapsed" id="loading-elapsed">已等待 0 秒</div>
+    </div>
   </section>
 
   <!-- BOTTOM: COMPACT KL730 TELEMETRY & CONTROLS -->
@@ -895,6 +2168,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <button class="ctrl-btn" id="btn-live" onclick="switchMode('live')">📡 LIVE 即時直播</button>
       <button class="ctrl-btn" id="btn-backup" onclick="switchMode('backup')">🎬 白天實景備援 (NPU)</button>
       <button class="ctrl-btn" id="btn-boxes" onclick="toggleBoxes()">🔍 偵測藍框＋錨點：關</button>
+      <button class="ctrl-btn line-btn" id="btn-line-send" onclick="sendToLine()" disabled>📩 尚未設定 LINE</button>
+      <span class="line-status" id="line-status-msg"></span>
       <div class="conf-wrap">
         <span>Conf</span>
         <input type="range" id="conf-slider" min="0.15" max="0.65" step="0.05" value="0.30" oninput="onConfInput(this.value)" onchange="applyConf(this.value)">
@@ -914,8 +2189,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 let currentShowBoxes = false;
+let switchStartedAt = 0;
+let pendingSwitch = false;
+let elapsedTimer = null;
+const LOT_NAMES = {
+  lublin: '波蘭 Lublin 賣場停車場',
+  tenguyama: '草津天狗山停車場一號',
+  matsumoto: '信州松本機場第二停車場'
+};
+
+function showLoading(title, sub) {
+  const el = document.getElementById('video-loading');
+  if (!switchStartedAt) switchStartedAt = Date.now();
+  if (title) document.getElementById('loading-title').textContent = title;
+  if (sub) document.getElementById('loading-sub').textContent = sub;
+  updateElapsedText();
+  el.classList.add('show');
+  if (!elapsedTimer) {
+    elapsedTimer = setInterval(updateElapsedText, 500);
+  }
+}
+
+function hideLoading() {
+  pendingSwitch = false;
+  switchStartedAt = 0;
+  document.getElementById('video-loading').classList.remove('show');
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+function updateElapsedText() {
+  if (!switchStartedAt) return;
+  const sec = Math.max(0, Math.floor((Date.now() - switchStartedAt) / 1000));
+  document.getElementById('loading-elapsed').textContent = `已等待 ${sec} 秒（解析直播串流與首幀推論通常需 5～25 秒）`;
+}
 
 async function selectLot(lotKey) {
+  pendingSwitch = true;
+  switchStartedAt = Date.now();
+  showLoading(`正在切換至 ${LOT_NAMES[lotKey] || lotKey}...`, '正在解析即時串流與啟動解碼，請稍候');
   await fetch('/api/switch', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -925,6 +2239,10 @@ async function selectLot(lotKey) {
 }
 
 async function switchMode(mode) {
+  pendingSwitch = true;
+  switchStartedAt = Date.now();
+  const modeLabel = mode === 'live' ? 'LIVE 即時直播' : '白天實景備援 (NPU)';
+  showLoading(`正在切換至 ${modeLabel}...`, '正在重新連線並等待首張畫面');
   await fetch('/api/switch', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -953,6 +2271,61 @@ async function applyConf(v) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({conf: parseFloat(v)})
   });
+}
+
+async function sendToLine() {
+  const btn = document.getElementById('btn-line-send');
+  const st = document.getElementById('line-status-msg');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  st.className = 'line-status busy';
+  st.textContent = '傳送中...';
+  try {
+    const r = await fetch('/api/line/send', {method: 'POST'});
+    const res = await r.json();
+    if (!res.ok) {
+      st.className = 'line-status err';
+      st.textContent = res.message || '傳送失敗';
+    }
+  } catch (e) {
+    st.className = 'line-status err';
+    st.textContent = '傳送失敗：無法連線至看板後端';
+  }
+  pollStatus();
+}
+
+function renderLineStatus(d) {
+  const btn = document.getElementById('btn-line-send');
+  const st = document.getElementById('line-status-msg');
+  const line = d.line || {configured: false, state: 'unconfigured', message: '尚未設定 LINE', cooldown_remaining: 0};
+  if (!line.configured) {
+    btn.disabled = true;
+    btn.textContent = '📩 尚未設定 LINE';
+    st.className = 'line-status';
+    st.textContent = '';
+    return;
+  }
+  const cd = Number(line.cooldown_remaining || 0);
+  if (line.state === 'sending') {
+    btn.disabled = true;
+    btn.textContent = '⏳ 傳送中...';
+    st.className = 'line-status busy';
+    st.textContent = line.message || '傳送中...';
+  } else {
+    btn.disabled = cd > 0;
+    btn.textContent = cd > 0 ? `📩 傳送車位到 LINE (${cd}s)` : '📩 傳送目前車位到 LINE';
+    if (line.state === 'sent') {
+      st.className = 'line-status ok';
+      st.textContent = `✅ ${line.message}`;
+    } else if (line.state === 'error') {
+      st.className = 'line-status err';
+      st.textContent = `❌ ${line.message}`;
+    } else {
+      st.className = 'line-status';
+      st.textContent = '';
+    }
+    st.title = line.message || '';
+  }
 }
 
 async function pollStatus() {
@@ -995,7 +2368,75 @@ async function pollStatus() {
     const bBox = document.getElementById('btn-boxes');
     bBox.textContent = currentShowBoxes ? '🔍 偵測藍框＋錨點：開' : '🔍 偵測藍框＋錨點：關';
     bBox.className = currentShowBoxes ? 'ctrl-btn box-on' : 'ctrl-btn';
+
+    if (d.is_switching) {
+      const targetName = LOT_NAMES[d.requested_lot] || d.requested_lot;
+      const modeTxt = d.requested_mode === 'live' ? 'LIVE 即時直播' : '白天實景備援';
+      showLoading(`正在載入 ${targetName}（${modeTxt}）`, d.status_msg || '解析與連線中...');
+    } else if (!pendingSwitch || (d.lot_key === d.requested_lot && d.frame_mode === d.requested_mode)) {
+      hideLoading();
+    }
+
+    renderScheduledStats(d);
+    renderLineStatus(d);
   } catch (e) {}
+}
+
+function renderScheduledStats(d) {
+  const strip = document.getElementById('sched-strip');
+  const listEl = document.getElementById('sched-list');
+  if (!d.scheduled_stats_enabled || !Array.isArray(d.scheduled_stats) || d.scheduled_stats.length === 0) {
+    strip.style.display = 'none';
+    return;
+  }
+  strip.style.display = 'flex';
+  listEl.innerHTML = '';
+  for (const s of d.scheduled_stats) {
+    const card = document.createElement('div');
+    const noData = (s.free_spots === null || s.free_spots === undefined);
+    const stale = !!s.is_stale;
+    card.className = 'sched-card' + (stale ? ' stale' : '') + (noData ? ' nodata' : '');
+
+    const left = document.createElement('div');
+    left.className = 'sched-left';
+    const lotSpan = document.createElement('span');
+    lotSpan.className = 'sched-lot';
+    lotSpan.textContent = s.lot_label;
+    const mainSpan = document.createElement('span');
+    mainSpan.className = 'sched-main';
+    mainSpan.textContent = noData ? `尚無 / ${s.total_spots}` : `空位 ${s.free_spots}/${s.total_spots}`;
+    left.appendChild(lotSpan);
+    left.appendChild(mainSpan);
+
+    const right = document.createElement('div');
+    right.className = 'sched-right';
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'sched-meta';
+    if (s.fetched_at) {
+      const hhmm = s.fetched_at.slice(11, 16);
+      const ageTxt = (s.age_minutes !== null && s.age_minutes !== undefined) ? `${s.age_minutes}分前` : '';
+      metaSpan.textContent = `${hhmm}${ageTxt ? ' (' + ageTxt + ')' : ''}`;
+      metaSpan.title = `台灣時間：${s.fetched_at}`;
+    } else {
+      metaSpan.textContent = '--';
+    }
+
+    const badge = document.createElement('span');
+    let bCls = 'sched-badge';
+    if (s.status === '連線失敗，顯示上次結果') bCls += ' warn';
+    else if (s.status === '畫面過暗，無法判斷') bCls += ' dark';
+    else if (s.status === '尚無資料') bCls += ' muted';
+    else if (stale) bCls += ' warn';
+    badge.className = bCls;
+    badge.textContent = s.status || '尚無資料';
+    if (s.error_msg) badge.title = s.error_msg;
+
+    right.appendChild(metaSpan);
+    right.appendChild(badge);
+    card.appendChild(left);
+    card.appendChild(right);
+    listEl.appendChild(card);
+  }
 }
 
 setInterval(pollStatus, 550);
@@ -1108,6 +2549,20 @@ def make_handler(engine: LiveInferenceEngine, grabber: MultiLotFrameGrabber):
                 self.wfile.write(body)
                 return
 
+            if path == "/api/line/send":
+                if engine.line_client is None:
+                    res = {"ok": False, "state": "unconfigured", "message": "尚未設定 LINE"}
+                else:
+                    res = engine.line_client.send_current_async(engine.get_telemetry())
+                body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             self.send_error(404)
 
     return DemoHandler
@@ -1124,6 +2579,17 @@ def main():
     parser.add_argument("--conf", type=float, default=0.30)
     parser.add_argument("--show-boxes", action="store_true", help="Show blue vehicle boxes on startup (default: off)")
     parser.add_argument("--fps", type=float, default=8.0, help="Target decode FPS for live streams")
+    parser.add_argument("--no-scheduled-stats", action="store_true", help="Disable background scheduled 3-lot stats (also disables auto LINE alerts)")
+    parser.add_argument("--enable-line-alerts", action="store_true", help="Enable state-change auto LINE alerts (default: off)")
+    parser.add_argument("--alert-full-pct", type=float, default=10.0, help="Nearly-full free ratio threshold %% (default: 10)")
+    parser.add_argument("--alert-recover-pct", type=float, default=20.0, help="Recovery free ratio threshold %% (default: 20)")
+    parser.add_argument("--alert-fail-streak", type=int, default=3, help="Consecutive fetch failures before offline alert (default: 3)")
+    parser.add_argument("--alert-cooldown-min", type=float, default=30.0, help="Per-lot same-type alert cooldown in minutes (default: 30)")
+    parser.add_argument("--alert-daily-limit", type=int, default=5, help="Max auto LINE alerts per day (default: 5)")
+    parser.add_argument("--stats-db", type=Path, default=DEFAULT_STATS_DB, help="SQLite path for scheduled stats")
+    parser.add_argument("--stats-interval", type=float, default=600.0, help="Scheduled stats interval seconds (default: 600)")
+    parser.add_argument("--stats-init-delay", type=float, default=60.0, help="Initial delay before first scheduled round (default: 60)")
+    parser.add_argument("--line-config", type=Path, default=DEFAULT_LINE_CONFIG, help="Path to chmod-600 line_config.env")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
@@ -1145,12 +2611,58 @@ def main():
             f"({len(roi_doc['spots'])} spots, backup={'YES' if backup_path.exists() else 'NO'})"
         )
 
+    line_client = LinePushClient(config_path=args.line_config)
+    print(
+        f"[Init] LINE push client: configured={'YES' if line_client.is_configured() else 'NO'} "
+        f"(config={args.line_config})"
+    )
+
     backend = KneronPlusBackend(
         args.nef,
         target="kl730",
         img_size=int(meta.get("img_size", 640)),
         kp_mode=args.kp_mode,
     )
+    npu_arbiter = NpuArbiter(backend)
+    stats_worker = None
+    alert_manager = None
+    if not args.no_scheduled_stats:
+        alerts_enabled = bool(args.enable_line_alerts)
+        alert_manager = AutoAlertManager(
+            db_path=args.stats_db,
+            line_client=line_client,
+            enabled=alerts_enabled,
+            full_pct=args.alert_full_pct,
+            recover_pct=args.alert_recover_pct,
+            fail_streak=args.alert_fail_streak,
+            cooldown_min=args.alert_cooldown_min,
+            daily_limit=args.alert_daily_limit,
+        )
+        print(
+            f"[Init] AutoAlertManager: enabled={'YES' if alerts_enabled else 'NO (default off)'} "
+            f"full<={args.alert_full_pct}% recover>={args.alert_recover_pct}% "
+            f"fail_streak={args.alert_fail_streak} cooldown={args.alert_cooldown_min}m "
+            f"daily_limit={args.alert_daily_limit}"
+        )
+        stats_worker = ScheduledStatsWorker(
+            npu_arbiter=npu_arbiter,
+            lots_by_key=lots_by_key,
+            db_path=args.stats_db,
+            img_size=int(meta.get("img_size", 640)),
+            strides=meta.get("strides", DEFAULT_STRIDES),
+            anchors_px=meta.get("anchors_px", DEFAULT_ANCHORS_PX),
+            nc=int(meta.get("nc", 1)),
+            interval_sec=args.stats_interval,
+            init_delay_sec=args.stats_init_delay,
+            on_lot_result=alert_manager.evaluate_lot_result,
+        )
+        print(
+            f"[Init] ScheduledStatsWorker enabled: db={args.stats_db} "
+            f"init_delay={args.stats_init_delay}s interval={args.stats_interval}s"
+        )
+    else:
+        print("[Init] ScheduledStatsWorker & AutoAlertManager disabled (--no-scheduled-stats)")
+
     grabber = MultiLotFrameGrabber(
         lots_by_key=lots_by_key,
         initial_lot=args.lot,
@@ -1161,6 +2673,9 @@ def main():
         backend=backend,
         grabber=grabber,
         lots_by_key=lots_by_key,
+        npu_arbiter=npu_arbiter,
+        stats_worker=stats_worker,
+        line_client=line_client,
         img_size=int(meta.get("img_size", 640)),
         strides=meta.get("strides", DEFAULT_STRIDES),
         anchors_px=meta.get("anchors_px", DEFAULT_ANCHORS_PX),
@@ -1183,6 +2698,8 @@ def main():
         print("\n[Shutdown] Stopping live dashboard...")
     finally:
         server.server_close()
+        if stats_worker is not None:
+            stats_worker.stop()
         engine.stop()
         grabber.stop()
         backend.close()

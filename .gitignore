@@ -38,3 +38,11 @@ kneo_pi_deploy/nef_out_kl730/compile/
 # Large binary report documents (maintained on Google Drive)
 *.docx
 *.pdf
+
+# Local backups, runtime SQLite stats DB & LINE secrets
+kneo_pi_deploy/backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+line_config.env

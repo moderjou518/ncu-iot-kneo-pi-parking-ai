@@ -2112,6 +2112,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-radius: 0;
     background: #000;
   }
+  .fs-hud {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    z-index: 12;
+    display: none;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-radius: 12px;
+    background: rgba(8, 15, 29, 0.78);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    backdrop-filter: blur(6px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  }
+  .video-card:fullscreen .fs-hud,
+  .video-card:-webkit-full-screen .fs-hud {
+    display: flex;
+  }
+  .fs-hud-lot {
+    font-size: 16px;
+    font-weight: 800;
+    color: #f8fafc;
+    padding-right: 10px;
+    border-right: 1px solid rgba(148, 163, 184, 0.3);
+  }
+  .fs-hud-item {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .fs-hud-item .lbl { font-size: 12px; color: var(--muted); font-weight: 700; }
+  .fs-hud-item .num { font-size: 28px; font-weight: 900; line-height: 1; font-variant-numeric: tabular-nums; }
+  .fs-hud-item.free .num { color: var(--green); }
+  .fs-hud-item.occ .num { color: var(--red); }
+  .fs-hud-meta { font-size: 13px; color: var(--amber); font-weight: 700; font-variant-numeric: tabular-nums; }
   .pause-badge {
     position: absolute;
     top: 12px;
@@ -2365,6 +2401,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <!-- CENTER: LARGE HERO LIVE VIDEO -->
     <section class="video-card" id="video-card">
       <img id="stream-img" src="/stream.mjpg" alt="KNEO Pi Live Stream" ondblclick="toggleFullscreen()">
+      <div class="fs-hud" id="fs-hud">
+        <span class="fs-hud-lot" id="fs-lot-name">信州松本機場第二停車場</span>
+        <div class="fs-hud-item free"><span class="lbl">目前空位</span><span class="num" id="fs-free">--</span></div>
+        <div class="fs-hud-item occ"><span class="lbl">已停車位</span><span class="num" id="fs-occ">--</span></div>
+        <span class="fs-hud-meta" id="fs-rate">--</span>
+      </div>
       <div class="pause-badge" id="pause-badge">⏸ 畫面已暫停（點擊 ▶ 或空白鍵繼續）</div>
       <div class="video-actions">
         <button class="fs-btn" id="btn-pause" onclick="togglePause()" title="暫停／繼續畫面（空白鍵）" aria-label="暫停或繼續畫面">
@@ -2610,6 +2652,10 @@ async function pollStatus() {
       document.getElementById('total-val').textContent = d.total_spots;
       document.getElementById('pct-val').textContent = `${d.occupancy_pct}%`;
       document.getElementById('pct-bar').style.width = `${Math.min(100, d.occupancy_pct)}%`;
+      document.getElementById('fs-lot-name').textContent = d.lot_name;
+      document.getElementById('fs-free').textContent = d.free_spots;
+      document.getElementById('fs-occ').textContent = d.occupied_spots;
+      document.getElementById('fs-rate').textContent = `/ ${d.total_spots} 格 (${d.occupancy_pct}%)`;
 
       document.getElementById('npu-ms').textContent = `${Math.round(d.npu_ms)} ms (${Math.round(d.npu_fps)} FPS)`;
       document.getElementById('e2e-ms').textContent = `${Math.round(d.e2e_ms)} ms (${Math.round(d.e2e_fps)} FPS)`;

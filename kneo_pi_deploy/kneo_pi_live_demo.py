@@ -2350,10 +2350,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="m-chip"><span class="k">偵測車輛</span><span class="v" id="veh-cnt">-- 台</span></div>
       </div>
 
-      <div class="legend-col">
-        <span><span class="lg-sq" style="background:#37d24b"></span>綠色：空位 ROI</span>
-        <span><span class="lg-sq" style="background:#f0372d"></span>紅色：已佔用 ROI</span>
-        <span><span class="lg-sq" style="background:#32d7ff"></span>淺藍框＋黃點（選開）：偵測車輛與車底接地錨點</span>
+      <div class="side-sub">偵測參數</div>
+      <div class="controls-col">
+        <button class="ctrl-btn" id="btn-boxes" onclick="toggleBoxes()">🔍 偵測藍框＋錨點：關</button>
+        <div class="conf-wrap">
+          <div class="conf-top"><span>信心門檻 Conf</span><strong id="conf-label" style="color:#f8fafc">0.30</strong></div>
+          <input type="range" id="conf-slider" min="0.15" max="0.65" step="0.05" value="0.30" oninput="onConfInput(this.value)" onchange="applyConf(this.value)">
+        </div>
       </div>
 
       <div class="meta-foot" id="updated-at">更新時間：--</div>
@@ -2388,17 +2391,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button class="ctrl-btn" id="btn-live" onclick="switchMode('live')">📡 LIVE 即時直播</button>
         <button class="ctrl-btn" id="btn-backup" onclick="switchMode('backup')">🎬 白天實景備援 (NPU)</button>
         <select class="ctrl-select" id="backup-date-select" onchange="selectBackupDate(this.value)" title="選擇備援影片日期" style="display:none"></select>
-        <button class="ctrl-btn" id="btn-boxes" onclick="toggleBoxes()">🔍 偵測藍框＋錨點：關</button>
-        <div class="conf-wrap">
-          <div class="conf-top"><span>信心門檻 Conf</span><strong id="conf-label" style="color:#f8fafc">0.30</strong></div>
-          <input type="range" id="conf-slider" min="0.15" max="0.65" step="0.05" value="0.30" oninput="onConfInput(this.value)" onchange="applyConf(this.value)">
-        </div>
       </div>
 
       <div class="side-sub">LINE 即時推播</div>
       <div class="controls-col">
         <button class="ctrl-btn line-btn" id="btn-line-send" onclick="sendToLine()" disabled>📩 尚未設定 LINE</button>
         <div class="line-status" id="line-status-msg"></div>
+      </div>
+
+      <div class="legend-col">
+        <span><span class="lg-sq" style="background:#37d24b"></span>綠色：空位 ROI</span>
+        <span><span class="lg-sq" style="background:#f0372d"></span>紅色：已佔用 ROI</span>
+        <span><span class="lg-sq" style="background:#32d7ff"></span>淺藍框＋黃點（選開）：偵測車輛與車底接地錨點</span>
       </div>
     </aside>
   </main>

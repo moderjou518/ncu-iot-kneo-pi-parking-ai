@@ -2358,19 +2358,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="nav-row">
       <div class="lot-tabs" id="lot-tabs">
-        <button class="lot-tab" data-lot="lublin" onclick="selectLot('lublin')">波蘭 Lublin 賣場 <span class="cnt">5 格</span></button>
-        <button class="lot-tab" data-lot="tenguyama" onclick="selectLot('tenguyama')">草津天狗山 <span class="cnt">14 格</span></button>
-        <button class="lot-tab" data-lot="matsumoto" onclick="selectLot('matsumoto')">信州松本機場 <span class="cnt">103 格</span></button>
+        <button class="lot-tab" data-lot="lublin" onclick="selectLot('lublin')">波蘭 Lublin 賣場</button>
+        <button class="lot-tab" data-lot="tenguyama" onclick="selectLot('tenguyama')">草津天狗山</button>
+        <button class="lot-tab" data-lot="matsumoto" onclick="selectLot('matsumoto')">信州松本機場</button>
       </div>
       <div class="status-pill">
         <span class="dot" id="status-dot"></span>
         <span id="status-text">連線中...</span>
       </div>
-    </div>
-
-    <div class="sched-strip" id="sched-strip" style="display:none">
-      <span class="sched-head" title="每 10 分鐘依序對三場真實直播取 3 張影格多數決統計，與上方即時看板數字獨立">定時統計</span>
-      <div class="sched-list" id="sched-list"></div>
     </div>
   </section>
 
@@ -2719,7 +2714,6 @@ async function pollStatus() {
       hideLoading();
     }
 
-    renderScheduledStats(d);
     renderLineStatus(d);
   } catch (e) {}
 }

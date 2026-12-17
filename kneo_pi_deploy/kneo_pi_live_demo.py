@@ -2202,7 +2202,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--card2); border: 1px solid #1e2e4a; border-radius: 9px; padding: 6px 10px;
   }
   .m-chip .k { color: var(--muted); font-size: 11px; }
-  .m-chip .v { font-weight: 800; font-size: 14px; color: #f8fafc; font-variant-numeric: tabular-nums; }
+  .m-chip .v { font-weight: 800; font-size: 13.5px; color: #f8fafc; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .m-chip .v.hl { color: var(--blue); }
 
   .controls-col {
@@ -2263,7 +2263,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .lg-sq { display: inline-block; width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; }
 
-  @media (max-width: 1100px) {
+  @media (max-width: 1280px) {
+    .main-grid { grid-template-columns: 178px minmax(0, 1fr) 190px; gap: 6px; }
+    .side-panel { padding: 8px; gap: 6px; }
+    .lot-heading { min-width: 170px; }
+    .lot-heading h1 { font-size: 16px; }
+    .kpi-box { padding: 3px 10px; min-width: 86px; }
+    .kpi-box .num { font-size: 21px; }
+    .kpi-box.rate { min-width: 140px; }
+    .sched-card { padding: 2px 6px; font-size: 10.5px; gap: 4px; }
+    .sched-meta { font-size: 10px; }
+    .sched-badge { font-size: 10px; max-width: 110px; }
+  }
+  @media (max-width: 760px) {
     html, body { height: auto; overflow-y: auto; }
     .wrap { height: auto; }
     .main-grid { grid-template-columns: 1fr; }
@@ -2595,9 +2607,9 @@ async function pollStatus() {
       document.getElementById('pct-val').textContent = `${d.occupancy_pct}%`;
       document.getElementById('pct-bar').style.width = `${Math.min(100, d.occupancy_pct)}%`;
 
-      document.getElementById('npu-ms').textContent = `${d.npu_ms} ms (${d.npu_fps} FPS)`;
-      document.getElementById('e2e-ms').textContent = `${d.e2e_ms} ms (${d.e2e_fps} FPS)`;
-      document.getElementById('stream-fps').textContent = `${d.stream_fps} FPS`;
+      document.getElementById('npu-ms').textContent = `${Math.round(d.npu_ms)} ms (${Math.round(d.npu_fps)} FPS)`;
+      document.getElementById('e2e-ms').textContent = `${Math.round(d.e2e_ms)} ms (${Math.round(d.e2e_fps)} FPS)`;
+      document.getElementById('stream-fps').textContent = `${Math.round(d.stream_fps)} FPS`;
       document.getElementById('veh-cnt').textContent = `${d.vehicles_detected} 台`;
       document.getElementById('updated-at').textContent = `模型：models_730.nef (6.75 MB)\n累計幀數：${d.frames_processed}\n更新：${d.updated_at || '--'}`;
     }

@@ -1532,10 +1532,10 @@ class MultiLotFrameGrabber:
                         self.latest_frame_backup_date = eff_bdate if mode == "backup" else ""
                         self.latest_frame_id += 1
                         if mode == "live":
-                            self.status_msg = f"LIVE 即時連線中（{lot['full_name']}）"
+                            self.status_msg = f"LIVE 即時連線中（{lot['label']}）"
                         else:
                             d_tag = f" {eff_bdate}" if eff_bdate else ""
-                            self.status_msg = f"備援白天實景{d_tag}（{lot['full_name']}｜KL730 NPU 即時推論）"
+                            self.status_msg = f"備援白天實景{d_tag}（NPU）"
             except Exception as exc:
                 print(f"[Grabber] Stream read exception: {exc}")
             finally:
@@ -1890,20 +1890,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .stats-row {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
   }
   .lot-heading {
-    display: flex; flex-direction: column; gap: 1px; min-width: 210px;
+    flex: 0 0 auto;
+    display: flex; flex-direction: column; gap: 1px;
   }
   .lot-heading .eyebrow {
     font-size: 10px; color: var(--blue); font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;
   }
   .lot-heading h1 { font-size: 18px; font-weight: 800; line-height: 1.15; }
   .kpi-strip {
-    display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; flex: 1; justify-content: flex-end;
+    flex: 0 0 auto;
+    display: flex; flex-wrap: nowrap; align-items: stretch; gap: 8px; justify-content: center;
   }
   .kpi-box {
     background: var(--card2);
@@ -1947,9 +1949,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,0.14);
   }
   .status-pill {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 240px;
     display: inline-flex; align-items: center; gap: 7px;
-    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
     background: var(--card2); border: 1px solid var(--border);
+  }
+  .status-pill .dot { flex: 0 0 auto; }
+  #status-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
   .dot.backup { background: var(--blue); box-shadow: 0 0 8px var(--blue); }
@@ -2645,7 +2656,9 @@ async function pollStatus() {
       document.getElementById('veh-cnt').textContent = `${d.vehicles_detected} 台`;
       document.getElementById('updated-at').textContent = `模型：models_730.nef (6.75 MB)\n累計幀數：${d.frames_processed}\n更新：${d.updated_at || '--'}`;
     }
-    document.getElementById('status-text').textContent = d.status_msg;
+    const stEl = document.getElementById('status-text');
+    stEl.textContent = d.status_msg;
+    stEl.title = d.status_msg || '';
 
     document.querySelectorAll('.lot-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.lot === d.requested_lot);

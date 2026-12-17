@@ -1304,48 +1304,87 @@ class MultiLotFrameGrabber:
 
         self.requested_lot = initial_lot
         self.requested_mode = initial_mode
+        init_dates = list(lots_by_key[initial_lot].get("backup_videos", {}).keys())
+        self.requested_backup_date = init_dates[0] if init_dates else ""
         self.active_lot = initial_lot
         self.active_mode = initial_mode
+        self.active_backup_date = self.requested_backup_date
         self.status_msg = "初始化串流中..."
         self.last_error = ""
         self.latest_frame: np.ndarray | None = None
         self.latest_frame_lot = initial_lot
         self.latest_frame_mode = initial_mode
+        self.latest_frame_backup_date = ""
         self.latest_frame_id = 0
         self._generation = 0
 
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="MultiLotGrabber")
         self._thread.start()
 
-    def switch(self, lot_key: str | None = None, mode: str | None = None) -> None:
+    def _resolve_backup(self, lot: dict, backup_date: str) -> tuple[Path | None, str]:
+        bmap: dict[str, Path] = lot.get("backup_videos") or {}
+        if backup_date and backup_date in bmap and bmap[backup_date].is_file():
+            return bmap[backup_date], backup_date
+        for d, p in bmap.items():
+            if p.is_file():
+                return p, d
+        bp: Path | None = lot.get("backup_path")
+        if bp and bp.is_file():
+            return bp, ""
+        return None, ""
+
+    def switch(self, lot_key: str | None = None, mode: str | None = None, backup_date: str | None = None) -> None:
         with self._lock:
             if lot_key is not None and lot_key in self.lots_by_key:
                 self.requested_lot = lot_key
+            lot = self.lots_by_key[self.requested_lot]
+            avail_dates = list((lot.get("backup_videos") or {}).keys())
+            if backup_date is not None:
+                if backup_date in avail_dates:
+                    self.requested_backup_date = backup_date
+                if mode is None:
+                    mode = "backup"
+            elif self.requested_backup_date not in avail_dates:
+                self.requested_backup_date = avail_dates[0] if avail_dates else ""
             if mode is not None and mode in ("live", "backup"):
                 self.requested_mode = mode
             self._generation += 1
-            lot_name = self.lots_by_key[self.requested_lot]["label"]
-            mode_txt = "LIVE 即時直播" if self.requested_mode == "live" else "白天備援實景"
+            lot_name = lot["label"]
+            if self.requested_mode == "live":
+                mode_txt = "LIVE 即時直播"
+            else:
+                mode_txt = f"白天備援 {self.requested_backup_date}" if self.requested_backup_date else "白天備援實景"
             self.status_msg = f"正在切換至 {lot_name}（{mode_txt}）..."
         self._kill_proc()
 
-    def get_latest(self) -> tuple[np.ndarray | None, int, str, str]:
+    def get_latest(self) -> tuple[np.ndarray | None, int, str, str, str]:
         with self._lock:
             if self.latest_frame is None:
-                return None, self.latest_frame_id, self.latest_frame_lot, self.latest_frame_mode
-            return self.latest_frame.copy(), self.latest_frame_id, self.latest_frame_lot, self.latest_frame_mode
+                return None, self.latest_frame_id, self.latest_frame_lot, self.latest_frame_mode, self.latest_frame_backup_date
+            return (
+                self.latest_frame.copy(),
+                self.latest_frame_id,
+                self.latest_frame_lot,
+                self.latest_frame_mode,
+                self.latest_frame_backup_date,
+            )
 
     def get_state(self) -> dict:
         with self._lock:
             lot = self.lots_by_key[self.requested_lot]
+            avail_dates = list((lot.get("backup_videos") or {}).keys())
+            bp, _ = self._resolve_backup(lot, self.requested_backup_date)
             return {
                 "requested_lot": self.requested_lot,
                 "active_lot": self.active_lot,
                 "requested_mode": self.requested_mode,
                 "active_mode": self.active_mode,
+                "requested_backup_date": self.requested_backup_date,
+                "active_backup_date": self.active_backup_date,
+                "backup_dates": avail_dates,
                 "status_msg": self.status_msg,
                 "last_error": self.last_error,
-                "has_backup": bool(lot["backup_path"] and lot["backup_path"].is_file()),
+                "has_backup": bp is not None,
             }
 
     def stop(self) -> None:
@@ -1366,9 +1405,10 @@ class MultiLotFrameGrabber:
                 except Exception:
                     pass
 
-    def _start_ffmpeg(self, lot_key: str, mode: str) -> subprocess.Popen | None:
+    def _start_ffmpeg(self, lot_key: str, mode: str, backup_date: str = "") -> tuple[subprocess.Popen | None, str]:
         ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
         lot = self.lots_by_key[lot_key]
+        eff_date = ""
 
         if mode == "live":
             with self._lock:
@@ -1378,6 +1418,7 @@ class MultiLotFrameGrabber:
                 with self._lock:
                     self.active_lot = lot_key
                     self.active_mode = "live"
+                    self.active_backup_date = ""
                     self.last_error = ""
                     self.status_msg = f"{lot['label']} LIVE 連線中..."
                 cmd = [
@@ -1408,19 +1449,21 @@ class MultiLotFrameGrabber:
                 print(f"[Grabber] Live resolve failed for {lot_key}: {exc}")
                 with self._lock:
                     self.last_error = str(exc)
-                return None
+                return None, ""
         else:
-            bp: Path | None = lot.get("backup_path")
+            bp, eff_date = self._resolve_backup(lot, backup_date)
             if not bp or not bp.is_file():
                 with self._lock:
                     self.last_error = f"Backup video missing: {bp}"
                     self.status_msg = f"{lot['label']} 找不到備援影片"
-                return None
+                return None, ""
             with self._lock:
                 self.active_lot = lot_key
                 self.active_mode = "backup"
+                self.active_backup_date = eff_date
                 self.last_error = ""
-                self.status_msg = f"{lot['label']} 備援白天實景（KL730 NPU 即時推論）"
+                d_tag = f" {eff_date}" if eff_date else ""
+                self.status_msg = f"{lot['label']} 備援白天實景{d_tag}（KL730 NPU 即時推論）"
             cmd = [
                 ffmpeg,
                 "-loglevel", "error",
@@ -1441,7 +1484,7 @@ class MultiLotFrameGrabber:
         )
         with self._proc_lock:
             self._proc = proc
-        return proc
+        return proc, eff_date
 
     def _run_loop(self) -> None:
         fail_streak = 0
@@ -1449,14 +1492,16 @@ class MultiLotFrameGrabber:
             with self._lock:
                 lot_key = self.requested_lot
                 mode = self.requested_mode
+                req_bdate = self.requested_backup_date
                 gen = self._generation
 
-            proc = self._start_ffmpeg(lot_key, mode)
+            proc, eff_bdate = self._start_ffmpeg(lot_key, mode, req_bdate)
             if proc is None:
                 if mode == "live":
                     fail_streak += 1
                     lot = self.lots_by_key[lot_key]
-                    if fail_streak >= 2 and lot["backup_path"] and lot["backup_path"].is_file():
+                    bp_chk, _ = self._resolve_backup(lot, req_bdate)
+                    if fail_streak >= 2 and bp_chk is not None:
                         print(f"[Grabber] {lot_key} live failed twice, auto-falling back to backup video.")
                         with self._lock:
                             if self._generation == gen:
@@ -1484,11 +1529,13 @@ class MultiLotFrameGrabber:
                         self.latest_frame = frame
                         self.latest_frame_lot = lot_key
                         self.latest_frame_mode = mode
+                        self.latest_frame_backup_date = eff_bdate if mode == "backup" else ""
                         self.latest_frame_id += 1
                         if mode == "live":
                             self.status_msg = f"LIVE 即時連線中（{lot['full_name']}）"
                         else:
-                            self.status_msg = f"備援白天實景（{lot['full_name']}｜KL730 NPU 即時推論）"
+                            d_tag = f" {eff_bdate}" if eff_bdate else ""
+                            self.status_msg = f"備援白天實景{d_tag}（{lot['full_name']}｜KL730 NPU 即時推論）"
             except Exception as exc:
                 print(f"[Grabber] Stream read exception: {exc}")
             finally:
@@ -1502,7 +1549,8 @@ class MultiLotFrameGrabber:
                 still_live = (self.requested_mode == "live")
             if same_gen and still_live and not got_any:
                 fail_streak += 1
-                if fail_streak >= 2 and lot["backup_path"] and lot["backup_path"].is_file():
+                bp_chk, _ = self._resolve_backup(lot, req_bdate)
+                if fail_streak >= 2 and bp_chk is not None:
                     with self._lock:
                         self.requested_mode = "backup"
                         self.status_msg = f"{lot['label']} 串流中斷，已自動切換白天備援實景"
@@ -1634,6 +1682,7 @@ class LiveInferenceEngine:
             "kp_mode": backend.kp_mode,
             "frames_processed": 0,
             "frame_mode": "",
+            "frame_backup_date": "",
             "updated_at": "",
         }
         self._last_lot_mode = None
@@ -1667,6 +1716,11 @@ class LiveInferenceEngine:
             data.get("frames_processed", 0) == 0
             or data.get("lot_key") != data.get("requested_lot")
             or data.get("frame_mode") != data.get("requested_mode")
+            or (
+                data.get("requested_mode") == "backup"
+                and bool(data.get("requested_backup_date"))
+                and data.get("frame_backup_date") != data.get("requested_backup_date")
+            )
         )
         data["scheduled_stats_enabled"] = self.stats_worker is not None
         data["scheduled_stats"] = self.stats_worker.get_snapshot() if self.stats_worker is not None else []
@@ -1694,15 +1748,15 @@ class LiveInferenceEngine:
         frames_processed = 0
 
         while not self._stop_event.is_set():
-            frame, fid, lot_key, mode = self.grabber.get_latest()
+            frame, fid, lot_key, mode, bdate = self.grabber.get_latest()
             if frame is None or fid == last_frame_id:
                 time.sleep(0.015)
                 continue
             last_frame_id = fid
 
-            if (lot_key, mode) != self._last_lot_mode:
+            if (lot_key, mode, bdate) != self._last_lot_mode:
                 self.smoother = TemporalSmoother(self.confirm_frames)
-                self._last_lot_mode = (lot_key, mode)
+                self._last_lot_mode = (lot_key, mode, bdate)
                 fps_ts.clear()
 
             lot = self.lots_by_key[lot_key]
@@ -1777,6 +1831,7 @@ class LiveInferenceEngine:
                     "kp_mode": self.backend.kp_mode,
                     "frames_processed": frames_processed,
                     "frame_mode": mode,
+                    "frame_backup_date": bdate if mode == "backup" else "",
                     "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 self._cond.notify_all()
@@ -1802,99 +1857,110 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --amber: #f59e0b;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100vh;
+    overflow: hidden;
+  }
   body {
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", sans-serif;
-    min-height: 100vh;
-    padding: 8px 16px 10px;
+    padding: 6px 12px;
   }
-  .wrap { max-width: 1460px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .wrap {
+    height: 100%;
+    max-width: 1680px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
 
   /* === TOP SECTION: REAL-TIME OCCUPANCY KPIs + LOT SWITCHER === */
   .top-panel {
+    flex: 0 0 auto;
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 10px 14px;
+    border-radius: 12px;
+    padding: 7px 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    box-shadow: 0 6px 24px rgba(0,0,0,0.35);
+    gap: 6px;
+    box-shadow: 0 4px 18px rgba(0,0,0,0.35);
   }
   .stats-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px;
   }
   .lot-heading {
-    display: flex; flex-direction: column; gap: 2px; min-width: 240px;
+    display: flex; flex-direction: column; gap: 1px; min-width: 210px;
   }
   .lot-heading .eyebrow {
-    font-size: 11px; color: var(--blue); font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase;
+    font-size: 10px; color: var(--blue); font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;
   }
-  .lot-heading h1 { font-size: 22px; font-weight: 800; line-height: 1.2; }
+  .lot-heading h1 { font-size: 18px; font-weight: 800; line-height: 1.15; }
   .kpi-strip {
-    display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; flex: 1; justify-content: center;
+    display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; flex: 1; justify-content: flex-end;
   }
   .kpi-box {
     background: var(--card2);
     border: 1px solid #1f2f4d;
-    border-radius: 12px;
-    padding: 8px 18px;
-    min-width: 122px;
+    border-radius: 10px;
+    padding: 4px 14px;
+    min-width: 104px;
     text-align: center;
     display: flex; flex-direction: column; justify-content: center;
   }
-  .kpi-box .lbl { font-size: 12px; color: var(--muted); font-weight: 600; }
-  .kpi-box .num { font-size: 32px; font-weight: 800; line-height: 1.1; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi-box .lbl { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .kpi-box .num { font-size: 24px; font-weight: 800; line-height: 1.05; margin-top: 1px; font-variant-numeric: tabular-nums; }
   .kpi-box.free { border-color: rgba(34,197,94,0.45); background: rgba(20,83,45,0.22); }
   .kpi-box.free .num { color: var(--green); }
   .kpi-box.occ { border-color: rgba(239,68,68,0.45); background: rgba(127,29,29,0.22); }
   .kpi-box.occ .num { color: var(--red); }
   .kpi-box.total .num { color: #e2e8f0; }
-  .kpi-box.rate { min-width: 185px; text-align: left; }
+  .kpi-box.rate { min-width: 165px; text-align: left; }
   .rate-top { display: flex; justify-content: space-between; align-items: baseline; }
-  .rate-top .num { font-size: 24px; color: var(--amber); margin-top: 0; }
-  .bar-bg { height: 9px; background: #070d18; border-radius: 999px; overflow: hidden; margin-top: 6px; border: 1px solid #1e2d47; }
+  .rate-top .num { font-size: 20px; color: var(--amber); margin-top: 0; }
+  .bar-bg { height: 7px; background: #070d18; border-radius: 999px; overflow: hidden; margin-top: 4px; border: 1px solid #1e2d47; }
   .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #22c55e, #f59e0b, #ef4444); transition: width 0.35s ease; }
 
   .nav-row {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; padding-top: 8px; border-top: 1px solid #1c2a44;
+    gap: 8px; padding-top: 5px; border-top: 1px solid #1c2a44;
   }
-  .lot-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+  .lot-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
   .lot-tab {
-    padding: 8px 16px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--card2); color: #cbd5e1; font-size: 14px; font-weight: 700;
-    cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--card2); color: #cbd5e1; font-size: 13px; font-weight: 700;
+    cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 6px;
   }
   .lot-tab:hover { background: #1a2944; border-color: #3b5582; color: #fff; }
   .lot-tab.active {
     background: linear-gradient(135deg, #1d4ed8, #0284c7);
     border-color: #60a5fa; color: #ffffff;
-    box-shadow: 0 0 14px rgba(56,189,248,0.3);
+    box-shadow: 0 0 12px rgba(56,189,248,0.28);
   }
   .lot-tab .cnt {
-    font-size: 12px; padding: 1px 7px; border-radius: 999px; background: rgba(255,255,255,0.14);
+    font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,0.14);
   }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 8px;
-    padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
     background: var(--card2); border: 1px solid var(--border);
   }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
   .dot.backup { background: var(--blue); box-shadow: 0 0 8px var(--blue); }
 
   /* === SCHEDULED STATS STRIP (DISTINCT FROM TOP LIVE KPI) === */
   .sched-strip {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 8px;
-    padding-top: 6px;
+    gap: 6px;
+    padding-top: 4px;
     border-top: 1px dashed #1c2a44;
   }
   .sched-head {
@@ -1903,26 +1969,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     color: var(--blue);
     background: rgba(56,189,248,0.12);
     border: 1px solid rgba(56,189,248,0.3);
-    border-radius: 7px;
-    padding: 4px 8px;
+    border-radius: 6px;
+    padding: 2px 7px;
     white-space: nowrap;
   }
   .sched-list {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    gap: 6px;
     flex: 1;
   }
   .sched-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     background: var(--card2);
     border: 1px solid #1e2e4a;
-    border-radius: 9px;
-    padding: 5px 10px;
-    font-size: 12px;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 11px;
     min-width: 0;
   }
   .sched-card.stale {
@@ -1983,24 +2049,122 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-color: rgba(71,85,105,0.5);
   }
 
-  /* === CENTER SECTION: FULL-WIDTH HERO LIVE VIDEO === */
+  /* === MAIN 3-COLUMN WORKSPACE: LEFT METRICS | CENTER HERO VIDEO | RIGHT CONTROLS === */
+  .main-grid {
+    flex: 1 1 0;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 215px minmax(0, 1fr) 225px;
+    gap: 8px;
+  }
+  .side-panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    min-height: 0;
+  }
+  .side-title {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--blue);
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    padding-bottom: 5px;
+    border-bottom: 1px solid #1c2a44;
+  }
+  .side-sub {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    padding-top: 6px;
+    border-top: 1px dashed #1c2a44;
+  }
   .video-card {
     position: relative;
-    min-height: 260px;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     background: #04070e;
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: 12px;
     overflow: hidden;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
   }
   .video-card img {
     width: 100%;
-    max-height: 60vh;
+    height: 100%;
     display: block;
     object-fit: contain;
     background: #03060c;
-    margin: 0 auto;
   }
+  .video-card:fullscreen,
+  .video-card:-webkit-full-screen {
+    width: 100vw;
+    height: 100vh;
+    border: none;
+    border-radius: 0;
+    background: #000;
+  }
+  .pause-badge {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 12;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(120, 53, 15, 0.88);
+    border: 1px solid rgba(245, 158, 11, 0.7);
+    color: #fef3c7;
+    font-size: 12px;
+    font-weight: 700;
+    backdrop-filter: blur(4px);
+  }
+  .pause-badge.show { display: inline-flex; }
+  .video-actions {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .fs-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 9px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(8, 15, 29, 0.74);
+    color: #f8fafc;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    backdrop-filter: blur(4px);
+    transition: all 0.15s ease;
+    opacity: 0.88;
+  }
+  .fs-btn:hover {
+    opacity: 1;
+    background: rgba(14, 116, 144, 0.90);
+    border-color: var(--blue);
+    transform: scale(1.05);
+  }
+  .fs-btn.paused {
+    background: rgba(180, 83, 9, 0.90);
+    border-color: var(--amber);
+  }
+  .fs-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
   .video-loading {
     position: absolute;
     inset: 0;
@@ -2029,67 +2193,85 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .loading-sub { font-size: 14px; color: var(--blue); font-weight: 600; max-width: 560px; }
   .loading-elapsed { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-  /* === BOTTOM SECTION: COMPACT KL730 TELEMETRY + CONTROLS === */
-  .bottom-bar {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 10px 16px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .metrics-inline {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 13px;
+  /* === SIDEBAR METRICS & CONTROLS === */
+  .metrics-col {
+    display: flex; flex-direction: column; gap: 6px; font-size: 12px;
   }
   .m-chip {
-    display: inline-flex; align-items: center; gap: 6px;
-    background: var(--card2); border: 1px solid #1e2e4a; border-radius: 8px; padding: 5px 10px;
+    display: flex; flex-direction: column; gap: 2px;
+    background: var(--card2); border: 1px solid #1e2e4a; border-radius: 9px; padding: 6px 10px;
   }
-  .m-chip .k { color: var(--muted); }
-  .m-chip .v { font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
+  .m-chip .k { color: var(--muted); font-size: 11px; }
+  .m-chip .v { font-weight: 800; font-size: 14px; color: #f8fafc; font-variant-numeric: tabular-nums; }
   .m-chip .v.hl { color: var(--blue); }
 
-  .controls-inline {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  .controls-col {
+    display: flex; flex-direction: column; gap: 7px;
   }
   .ctrl-btn {
-    padding: 7px 13px; border-radius: 9px; border: 1px solid var(--border);
-    background: var(--card2); color: var(--text); font-size: 13px; font-weight: 600;
+    width: 100%; text-align: left;
+    padding: 8px 11px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--card2); color: var(--text); font-size: 12px; font-weight: 700;
     cursor: pointer; transition: all 0.15s ease;
   }
-  .ctrl-btn:hover { background: #1c2c49; }
+  .ctrl-btn:hover:not(:disabled) { background: #1c2c49; }
   .ctrl-btn.live-on { background: #14532d; border-color: #22c55e; color: #dcfce7; }
   .ctrl-btn.backup-on { background: #0c4a6e; border-color: #38bdf8; color: #e0f2fe; }
   .ctrl-btn.box-on { background: #713f12; border-color: #f59e0b; color: #fef3c7; }
   .ctrl-btn.line-btn { background: #064e3b; border-color: #10b981; color: #d1fae5; }
   .ctrl-btn.line-btn:hover:not(:disabled) { background: #065f46; }
   .ctrl-btn:disabled { opacity: 0.52; cursor: not-allowed; }
+  .ctrl-select {
+    width: 100%;
+    padding: 7px 10px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--card2); color: var(--text); font-size: 12px; font-weight: 700;
+    cursor: pointer; outline: none;
+  }
+  .ctrl-select:hover { border-color: var(--blue); }
+  .ctrl-select.active { border-color: #38bdf8; background: #0c4a6e; color: #e0f2fe; }
   .line-status {
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     color: var(--muted);
-    max-width: 240px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.35;
+    word-break: break-word;
+    min-height: 16px;
   }
   .line-status.ok { color: #86efac; }
   .line-status.err { color: #fca5a5; }
   .line-status.busy { color: var(--blue); }
 
   .conf-wrap {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
-    background: var(--card2); border: 1px solid #1e2e4a; border-radius: 9px; padding: 5px 10px;
+    display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted);
+    background: var(--card2); border: 1px solid #1e2e4a; border-radius: 9px; padding: 7px 10px;
   }
-  .conf-wrap input { width: 80px; }
-  .legend-inline {
-    display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); width: 100%;
-    padding-top: 6px; border-top: 1px dashed #1d2b45; align-items: center;
+  .conf-top { display: flex; justify-content: space-between; align-items: center; }
+  .conf-wrap input { width: 100%; }
+  .legend-col {
+    display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--muted);
+    padding-top: 6px; border-top: 1px dashed #1d2b45; line-height: 1.35;
   }
-  .lg-sq { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  .meta-foot {
+    margin-top: auto;
+    font-size: 11px;
+    color: #64748b;
+    line-height: 1.5;
+    padding-top: 6px;
+    border-top: 1px dashed #1d2b45;
+    white-space: pre-line;
+    word-break: break-word;
+  }
+  .lg-sq { display: inline-block; width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; }
+
+  @media (max-width: 1100px) {
+    html, body { height: auto; overflow-y: auto; }
+    .wrap { height: auto; }
+    .main-grid { grid-template-columns: 1fr; }
+    .video-card { order: -1; min-height: 260px; height: auto; }
+    .video-card img { height: auto; max-height: 55vh; }
+    .sched-strip { flex-wrap: wrap; }
+    .sched-list { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -2144,51 +2326,76 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- CENTER: LARGE LIVE VIDEO -->
-  <section class="video-card">
-    <img id="stream-img" src="/stream.mjpg" alt="KNEO Pi Live Stream">
-    <div class="video-loading" id="video-loading">
-      <div class="spinner"></div>
-      <div class="loading-title" id="loading-title">正在切換影像來源...</div>
-      <div class="loading-sub" id="loading-sub">連線與解析串流中，請稍候</div>
-      <div class="loading-elapsed" id="loading-elapsed">已等待 0 秒</div>
-    </div>
-  </section>
-
-  <!-- BOTTOM: COMPACT KL730 TELEMETRY & CONTROLS -->
-  <section class="bottom-bar">
-    <div class="metrics-inline">
-      <div class="m-chip"><span class="k">KL730 NPU</span><span class="v hl" id="npu-ms">-- ms</span></div>
-      <div class="m-chip"><span class="k">端到端推論</span><span class="v hl" id="e2e-ms">-- ms</span></div>
-      <div class="m-chip"><span class="k">畫面更新</span><span class="v" id="stream-fps">-- FPS</span></div>
-      <div class="m-chip"><span class="k">偵測車輛</span><span class="v" id="veh-cnt">-- 台</span></div>
-    </div>
-
-    <div class="controls-inline">
-      <button class="ctrl-btn" id="btn-live" onclick="switchMode('live')">📡 LIVE 即時直播</button>
-      <button class="ctrl-btn" id="btn-backup" onclick="switchMode('backup')">🎬 白天實景備援 (NPU)</button>
-      <button class="ctrl-btn" id="btn-boxes" onclick="toggleBoxes()">🔍 偵測藍框＋錨點：關</button>
-      <button class="ctrl-btn line-btn" id="btn-line-send" onclick="sendToLine()" disabled>📩 尚未設定 LINE</button>
-      <span class="line-status" id="line-status-msg"></span>
-      <div class="conf-wrap">
-        <span>Conf</span>
-        <input type="range" id="conf-slider" min="0.15" max="0.65" step="0.05" value="0.30" oninput="onConfInput(this.value)" onchange="applyConf(this.value)">
-        <strong id="conf-label" style="color:#f8fafc">0.30</strong>
+  <!-- MAIN 3-COLUMN WORKSPACE: LEFT TELEMETRY | CENTER HERO VIDEO | RIGHT CONTROLS -->
+  <main class="main-grid">
+    <!-- LEFT SIDEBAR: KL730 METRICS + LEGEND -->
+    <aside class="side-panel">
+      <div class="side-title">KL730 推論監控</div>
+      <div class="metrics-col">
+        <div class="m-chip"><span class="k">KL730 NPU</span><span class="v hl" id="npu-ms">-- ms</span></div>
+        <div class="m-chip"><span class="k">端到端推論</span><span class="v hl" id="e2e-ms">-- ms</span></div>
+        <div class="m-chip"><span class="k">畫面更新</span><span class="v" id="stream-fps">-- FPS</span></div>
+        <div class="m-chip"><span class="k">偵測車輛</span><span class="v" id="veh-cnt">-- 台</span></div>
       </div>
-    </div>
 
-    <div class="legend-inline">
-      <span><span class="lg-sq" style="background:#37d24b"></span>綠色：空位 ROI</span>
-      <span><span class="lg-sq" style="background:#f0372d"></span>紅色：已佔用 ROI</span>
-      <span><span class="lg-sq" style="background:#32d7ff"></span>淺藍框＋黃點（選開）：YOLOv7-tiny 偵測車輛與車底接地錨點</span>
-      <span style="margin-left:auto" id="updated-at">更新時間：--</span>
-    </div>
-  </section>
+      <div class="legend-col">
+        <span><span class="lg-sq" style="background:#37d24b"></span>綠色：空位 ROI</span>
+        <span><span class="lg-sq" style="background:#f0372d"></span>紅色：已佔用 ROI</span>
+        <span><span class="lg-sq" style="background:#32d7ff"></span>淺藍框＋黃點（選開）：偵測車輛與車底接地錨點</span>
+      </div>
+
+      <div class="meta-foot" id="updated-at">更新時間：--</div>
+    </aside>
+
+    <!-- CENTER: LARGE HERO LIVE VIDEO -->
+    <section class="video-card" id="video-card">
+      <img id="stream-img" src="/stream.mjpg" alt="KNEO Pi Live Stream" ondblclick="toggleFullscreen()">
+      <div class="pause-badge" id="pause-badge">⏸ 畫面已暫停（點擊 ▶ 或空白鍵繼續）</div>
+      <div class="video-actions">
+        <button class="fs-btn" id="btn-pause" onclick="togglePause()" title="暫停／繼續畫面（空白鍵）" aria-label="暫停或繼續畫面">
+          <svg id="icon-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          <svg id="icon-play" viewBox="0 0 24 24" style="display:none"><polygon points="6,4 20,12 6,20"/></svg>
+        </button>
+        <button class="fs-btn" id="btn-fullscreen" onclick="toggleFullscreen()" title="全螢幕顯示（按 ESC 還原）" aria-label="全螢幕切換">
+          <svg id="fs-icon-expand" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          <svg id="fs-icon-exit" viewBox="0 0 24 24" style="display:none"><path d="M4 14h6v6m10-10h-6V4m0 6 7-7M3 21l7-7"/></svg>
+        </button>
+      </div>
+      <div class="video-loading" id="video-loading">
+        <div class="spinner"></div>
+        <div class="loading-title" id="loading-title">正在切換影像來源...</div>
+        <div class="loading-sub" id="loading-sub">連線與解析串流中，請稍候</div>
+        <div class="loading-elapsed" id="loading-elapsed">已等待 0 秒</div>
+      </div>
+    </section>
+
+    <!-- RIGHT SIDEBAR: INTERACTIVE CONTROLS & LINE PUSH -->
+    <aside class="side-panel">
+      <div class="side-title">影像來源與控制</div>
+      <div class="controls-col">
+        <button class="ctrl-btn" id="btn-live" onclick="switchMode('live')">📡 LIVE 即時直播</button>
+        <button class="ctrl-btn" id="btn-backup" onclick="switchMode('backup')">🎬 白天實景備援 (NPU)</button>
+        <select class="ctrl-select" id="backup-date-select" onchange="selectBackupDate(this.value)" title="選擇備援影片日期" style="display:none"></select>
+        <button class="ctrl-btn" id="btn-boxes" onclick="toggleBoxes()">🔍 偵測藍框＋錨點：關</button>
+        <div class="conf-wrap">
+          <div class="conf-top"><span>信心門檻 Conf</span><strong id="conf-label" style="color:#f8fafc">0.30</strong></div>
+          <input type="range" id="conf-slider" min="0.15" max="0.65" step="0.05" value="0.30" oninput="onConfInput(this.value)" onchange="applyConf(this.value)">
+        </div>
+      </div>
+
+      <div class="side-sub">LINE 即時推播</div>
+      <div class="controls-col">
+        <button class="ctrl-btn line-btn" id="btn-line-send" onclick="sendToLine()" disabled>📩 尚未設定 LINE</button>
+        <div class="line-status" id="line-status-msg"></div>
+      </div>
+    </aside>
+  </main>
 
 </div>
 
 <script>
 let currentShowBoxes = false;
+let isPaused = false;
 let switchStartedAt = 0;
 let pendingSwitch = false;
 let elapsedTimer = null;
@@ -2226,7 +2433,38 @@ function updateElapsedText() {
   document.getElementById('loading-elapsed').textContent = `已等待 ${sec} 秒（解析直播串流與首幀推論通常需 5～25 秒）`;
 }
 
+function resumeVideo() {
+  if (!isPaused) return;
+  isPaused = false;
+  document.getElementById('stream-img').src = '/stream.mjpg?t=' + Date.now();
+  document.getElementById('pause-badge').classList.remove('show');
+  document.getElementById('icon-pause').style.display = 'block';
+  document.getElementById('icon-play').style.display = 'none';
+  document.getElementById('btn-pause').classList.remove('paused');
+}
+
+function togglePause() {
+  if (isPaused) {
+    resumeVideo();
+  } else {
+    isPaused = true;
+    document.getElementById('stream-img').src = '/snapshot.jpg?t=' + Date.now();
+    document.getElementById('pause-badge').classList.add('show');
+    document.getElementById('icon-pause').style.display = 'none';
+    document.getElementById('icon-play').style.display = 'block';
+    document.getElementById('btn-pause').classList.add('paused');
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && !['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement?.tagName)) {
+    e.preventDefault();
+    togglePause();
+  }
+});
+
 async function selectLot(lotKey) {
+  resumeVideo();
   pendingSwitch = true;
   switchStartedAt = Date.now();
   showLoading(`正在切換至 ${LOT_NAMES[lotKey] || lotKey}...`, '正在解析即時串流與啟動解碼，請稍候');
@@ -2239,14 +2477,31 @@ async function selectLot(lotKey) {
 }
 
 async function switchMode(mode) {
+  resumeVideo();
   pendingSwitch = true;
   switchStartedAt = Date.now();
   const modeLabel = mode === 'live' ? 'LIVE 即時直播' : '白天實景備援 (NPU)';
   showLoading(`正在切換至 ${modeLabel}...`, '正在重新連線並等待首張畫面');
+  const sel = document.getElementById('backup-date-select');
+  const body = mode === 'backup' && sel && sel.value ? {mode, backup_date: sel.value} : {mode};
   await fetch('/api/switch', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({mode})
+    body: JSON.stringify(body)
+  });
+  pollStatus();
+}
+
+async function selectBackupDate(dateStr) {
+  if (!dateStr) return;
+  resumeVideo();
+  pendingSwitch = true;
+  switchStartedAt = Date.now();
+  showLoading(`正在載入 ${dateStr} 白天實景備援...`, '正在切換備援影片並等待首張畫面');
+  await fetch('/api/switch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode: 'backup', backup_date: dateStr})
   });
   pollStatus();
 }
@@ -2332,19 +2587,21 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status', {cache: 'no-store'});
     const d = await r.json();
-    document.getElementById('lot-title').textContent = d.lot_name;
-    document.getElementById('free-val').textContent = d.free_spots;
-    document.getElementById('occ-val').textContent = d.occupied_spots;
-    document.getElementById('total-val').textContent = d.total_spots;
-    document.getElementById('pct-val').textContent = `${d.occupancy_pct}%`;
-    document.getElementById('pct-bar').style.width = `${Math.min(100, d.occupancy_pct)}%`;
+    if (!isPaused) {
+      document.getElementById('lot-title').textContent = d.lot_name;
+      document.getElementById('free-val').textContent = d.free_spots;
+      document.getElementById('occ-val').textContent = d.occupied_spots;
+      document.getElementById('total-val').textContent = d.total_spots;
+      document.getElementById('pct-val').textContent = `${d.occupancy_pct}%`;
+      document.getElementById('pct-bar').style.width = `${Math.min(100, d.occupancy_pct)}%`;
 
-    document.getElementById('npu-ms').textContent = `${d.npu_ms} ms (${d.npu_fps} FPS)`;
-    document.getElementById('e2e-ms').textContent = `${d.e2e_ms} ms (${d.e2e_fps} FPS)`;
-    document.getElementById('stream-fps').textContent = `${d.stream_fps} FPS`;
-    document.getElementById('veh-cnt').textContent = `${d.vehicles_detected} 台`;
+      document.getElementById('npu-ms').textContent = `${d.npu_ms} ms (${d.npu_fps} FPS)`;
+      document.getElementById('e2e-ms').textContent = `${d.e2e_ms} ms (${d.e2e_fps} FPS)`;
+      document.getElementById('stream-fps').textContent = `${d.stream_fps} FPS`;
+      document.getElementById('veh-cnt').textContent = `${d.vehicles_detected} 台`;
+      document.getElementById('updated-at').textContent = `模型：models_730.nef (6.75 MB)\n累計幀數：${d.frames_processed}\n更新：${d.updated_at || '--'}`;
+    }
     document.getElementById('status-text').textContent = d.status_msg;
-    document.getElementById('updated-at').textContent = `模型：models_730.nef (6.75 MB)｜累計幀數：${d.frames_processed}｜更新：${d.updated_at || '--'}`;
 
     document.querySelectorAll('.lot-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.lot === d.requested_lot);
@@ -2363,6 +2620,29 @@ async function pollStatus() {
       bBack.className = 'ctrl-btn backup-on';
     }
     bBack.style.display = d.has_backup ? 'inline-block' : 'none';
+
+    const bSel = document.getElementById('backup-date-select');
+    const dates = Array.isArray(d.backup_dates) ? d.backup_dates : [];
+    if (dates.length > 0) {
+      const sig = dates.join(',');
+      if (bSel.dataset.sig !== sig) {
+        bSel.dataset.sig = sig;
+        bSel.innerHTML = '';
+        for (const dt of dates) {
+          const opt = document.createElement('option');
+          opt.value = dt;
+          opt.textContent = dt.slice(5).replace('-', '/') + ' 備援';
+          bSel.appendChild(opt);
+        }
+      }
+      if (d.requested_backup_date && bSel.value !== d.requested_backup_date) {
+        bSel.value = d.requested_backup_date;
+      }
+      bSel.style.display = 'inline-block';
+      bSel.className = d.active_mode === 'backup' ? 'ctrl-select active' : 'ctrl-select';
+    } else {
+      bSel.style.display = 'none';
+    }
 
     currentShowBoxes = !!d.show_boxes;
     const bBox = document.getElementById('btn-boxes');
@@ -2438,6 +2718,34 @@ function renderScheduledStats(d) {
     listEl.appendChild(card);
   }
 }
+
+function toggleFullscreen() {
+  const card = document.getElementById('video-card');
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!fsEl) {
+    if (card.requestFullscreen) card.requestFullscreen();
+    else if (card.webkitRequestFullscreen) card.webkitRequestFullscreen();
+  } else {
+    if (document.exitFullscreen) document.exitFullscreen();
+    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+  }
+}
+
+function updateFullscreenIcon() {
+  const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+  const exp = document.getElementById('fs-icon-expand');
+  const ext = document.getElementById('fs-icon-exit');
+  const btn = document.getElementById('btn-fullscreen');
+  if (exp && ext) {
+    exp.style.display = isFs ? 'none' : 'block';
+    ext.style.display = isFs ? 'block' : 'none';
+  }
+  if (btn) {
+    btn.title = isFs ? '退出全螢幕（按 ESC 還原）' : '全螢幕顯示（按 ESC 還原）';
+  }
+}
+document.addEventListener('fullscreenchange', updateFullscreenIcon);
+document.addEventListener('webkitfullscreenchange', updateFullscreenIcon);
 
 setInterval(pollStatus, 550);
 pollStatus();
@@ -2528,8 +2836,9 @@ def make_handler(engine: LiveInferenceEngine, grabber: MultiLotFrameGrabber):
             if path in ("/api/switch", "/api/mode"):
                 lot = payload.get("lot")
                 mode = payload.get("mode")
-                grabber.switch(lot_key=lot, mode=mode)
-                body = json.dumps({"ok": True, "lot": lot, "mode": mode}).encode("utf-8")
+                backup_date = payload.get("backup_date")
+                grabber.switch(lot_key=lot, mode=mode, backup_date=backup_date)
+                body = json.dumps({"ok": True, "lot": lot, "mode": mode, "backup_date": backup_date}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -2597,18 +2906,28 @@ def main():
     meta = json.loads(args.meta.read_text(encoding="utf-8")) if args.meta.exists() else {}
 
     lots_by_key: dict[str, dict] = {}
+    backup_dir = SCRIPT_DIR / "backup_videos"
     for cfg in LOT_CONFIGS:
         roi_path = args.roi_dir / cfg["roi_file"]
         roi_doc = json.loads(roi_path.read_text(encoding="utf-8"))
         backup_path = SCRIPT_DIR / cfg["backup_file"]
+        backup_videos: dict[str, Path] = {}
+        if backup_dir.is_dir():
+            prefix = f"{cfg['key']}_"
+            for mp4 in sorted(backup_dir.glob(f"{prefix}*.mp4"), reverse=True):
+                d_str = mp4.stem[len(prefix):]
+                if d_str:
+                    backup_videos[d_str] = mp4
         lots_by_key[cfg["key"]] = {
             **cfg,
             "spots": roi_doc["spots"],
             "backup_path": backup_path if backup_path.exists() else None,
+            "backup_videos": backup_videos,
         }
         print(
             f"[Init] Lot '{cfg['key']}': {cfg['full_name']} "
-            f"({len(roi_doc['spots'])} spots, backup={'YES' if backup_path.exists() else 'NO'})"
+            f"({len(roi_doc['spots'])} spots, backup={'YES' if (backup_path.exists() or backup_videos) else 'NO'}, "
+            f"dated_backups={list(backup_videos.keys())})"
         )
 
     line_client = LinePushClient(config_path=args.line_config)

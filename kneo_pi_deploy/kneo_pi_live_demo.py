@@ -2325,15 +2325,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 <div class="wrap">
 
-  <!-- TOP: REAL-TIME OCCUPANCY STATS + LOT SWITCHER -->
+  <!-- TOP: SINGLE-ROW LOT SWITCHER + REAL-TIME KPIs + STATUS -->
   <section class="top-panel">
     <div class="stats-row">
       <div class="lot-heading">
         <div class="eyebrow">KNEO Pi · KL730 NPU INT8 即時辨識系統</div>
-        <h1 id="lot-title">信州松本機場第二停車場</h1>
+        <div class="lot-tabs" id="lot-tabs" style="margin-top:3px">
+          <button class="lot-tab" data-lot="lublin" onclick="selectLot('lublin')">波蘭 Lublin 賣場</button>
+          <button class="lot-tab" data-lot="tenguyama" onclick="selectLot('tenguyama')">草津天狗山</button>
+          <button class="lot-tab" data-lot="matsumoto" onclick="selectLot('matsumoto')">信州松本機場</button>
+        </div>
       </div>
 
-      <div class="kpi-strip">
+      <div class="kpi-strip" style="justify-content:center">
         <div class="kpi-box free">
           <div class="lbl">目前空位</div>
           <div class="num" id="free-val">--</div>
@@ -2346,22 +2350,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="lbl">總車格數</div>
           <div class="num" id="total-val">--</div>
         </div>
-        <div class="kpi-box rate">
-          <div class="rate-top">
-            <span class="lbl">場地使用率</span>
-            <span class="num" id="pct-val">0.0%</span>
-          </div>
-          <div class="bar-bg"><div class="bar-fill" id="pct-bar"></div></div>
-        </div>
       </div>
-    </div>
 
-    <div class="nav-row">
-      <div class="lot-tabs" id="lot-tabs">
-        <button class="lot-tab" data-lot="lublin" onclick="selectLot('lublin')">波蘭 Lublin 賣場</button>
-        <button class="lot-tab" data-lot="tenguyama" onclick="selectLot('tenguyama')">草津天狗山</button>
-        <button class="lot-tab" data-lot="matsumoto" onclick="selectLot('matsumoto')">信州松本機場</button>
-      </div>
       <div class="status-pill">
         <span class="dot" id="status-dot"></span>
         <span id="status-text">連線中...</span>
@@ -2641,12 +2631,9 @@ async function pollStatus() {
     const r = await fetch('/api/status', {cache: 'no-store'});
     const d = await r.json();
     if (!isPaused) {
-      document.getElementById('lot-title').textContent = d.lot_name;
       document.getElementById('free-val').textContent = d.free_spots;
       document.getElementById('occ-val').textContent = d.occupied_spots;
       document.getElementById('total-val').textContent = d.total_spots;
-      document.getElementById('pct-val').textContent = `${d.occupancy_pct}%`;
-      document.getElementById('pct-bar').style.width = `${Math.min(100, d.occupancy_pct)}%`;
       document.getElementById('fs-lot-name').textContent = d.lot_name;
       document.getElementById('fs-free').textContent = d.free_spots;
       document.getElementById('fs-occ').textContent = d.occupied_spots;

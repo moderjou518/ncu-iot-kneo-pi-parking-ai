@@ -1,0 +1,6 @@
+# Parking Lot Vehicle Detection Dataset (Single-class for KNEO Pi / YOLOv7-tiny)
+train: /Users/moder/Documents/NCU/IOT/dataset/images/train
+val: /Users/moder/Documents/NCU/IOT/dataset/images/val
+
+nc: 1
+names: ['vehicle']

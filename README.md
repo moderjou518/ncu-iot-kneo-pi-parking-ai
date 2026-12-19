@@ -77,5 +77,58 @@ python3 kneo_pi_deploy/eval_kneo_pi_val.py \
   --kp-mode image
 ```
 
-## Demo 展示影片
+## Demo 展示影片與簡報
 - [高清 64 秒三地實景縮時 Demo 影片（Google Drive）](https://drive.google.com/file/d/1_cmJEcdylda0i0rJezmpCacQ67GbglDD/view?usp=drivesdk)
+- 期末專題簡報：`期末專題簡報_KNEO_Pi_AI智慧停車場.pptx`
+
+---
+
+## 從零重建系統指南（Rebuild from Scratch）
+
+本倉庫已包含重建整套系統所需的全部核心程式碼、微調模型（`best.pt`、`yolov7_tiny_parking_kneron.onnx`、`models_730.nef`）、ROI 標定（`rois/`）、`/roi` 參考圖（`roi_samples/`）、三場白天備援影片（`kneo_pi_deploy/*_daytime_backup.mp4`）與標註檔（`dataset/labels/`）。
+
+### A. Mac / 電腦端環境重建（推論、重訓與 ONNX 匯出）
+```bash
+git clone https://github.com/moderjou518/ncu-iot-kneo-pi-parking-ai.git
+cd ncu-iot-kneo-pi-parking-ai
+
+# 1. 建立 Python 虛擬環境並安裝套件
+python3 -m venv .venv_yolo
+source .venv_yolo/bin/activate
+pip install -r requirements.txt
+
+# 2. 若需執行 PyTorch 微調訓練或重匯 ONNX，再拉取上游 YOLOv7 原始碼
+git clone https://github.com/WongKinYiu/yolov7.git
+
+# 3. 啟動本機 ROI 標定工具（選用）
+python3 roi_tool/server.py --port 8765
+```
+
+### B. KNEO Pi（KL730 NPU）板端從零部署
+```bash
+# 1. 在 KNEO Pi 上取得本專案
+git clone https://github.com/moderjou518/ncu-iot-kneo-pi-parking-ai.git ~/parking_ai
+cd ~/parking_ai
+
+# 2. 確認板端具備 ffmpeg 與 yt-dlp（解壓至 yt_dlp_dir 可加快 ARM 解析速度）
+which ffmpeg || sudo pacman -S ffmpeg
+curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o ~/parking_ai/yt-dlp
+chmod +x ~/parking_ai/yt-dlp
+
+# 3. 設定 LINE Messaging API 金鑰（選用，請勿提交至 GitHub）
+cp kneo_pi_deploy/line_config.env.example ~/parking_ai/line_config.env
+chmod 600 ~/parking_ai/line_config.env
+nano ~/parking_ai/line_config.env   # 填入 LINE_CHANNEL_ACCESS_TOKEN 與 LINE_TO
+
+# 4. 安裝並啟用 systemd 開機自啟服務
+su -c "cp /home/alarm/parking_ai/kneo_pi_deploy/parking-live-demo.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now parking-live-demo.service"
+
+# 5. 開啟瀏覽器檢視
+#    主看板：http://kneo-pi.local:8080
+#    線上 ROI 標定與熱重載：http://kneo-pi.local:8080/roi
+```
+
+### C. 常用啟動參數說明（`kneo_pi_live_demo.py`）
+- `--no-scheduled-stats`：關閉背景三場定時統計（現場 Demo 預設開啟此旗標以專注即時串流）。
+- `--enable-line-alerts`：啟用狀態改變自動 LINE 通知（預設關閉；需先移除 `--no-scheduled-stats`）。
+- 若要加入多日期白天備援影片，將 720p MP4 依 `{lot_key}_{YYYY-MM-DD}.mp4` 放入 `kneo_pi_deploy/backup_videos/` 即可自動偵測顯示。

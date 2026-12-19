@@ -12,16 +12,24 @@ logs/
 停車場/
 
 # Training datasets, cloned upstream YOLOv7, large checkpoints & video outputs
-dataset/
+dataset/images/
 yolov7/
-runs_train/
+runs_train/*
+!runs_train/yolov7_tiny_parking_v1/
+runs_train/yolov7_tiny_parking_v1/*
+!runs_train/yolov7_tiny_parking_v1/weights/
+runs_train/yolov7_tiny_parking_v1/weights/*
+!runs_train/yolov7_tiny_parking_v1/weights/best.pt
 baseline_results/
 finetuned_results/
 demo/
 upload_pack/
 *.pt
+!runs_train/yolov7_tiny_parking_v1/weights/best.pt
 *.onnx
+!kneo_pi_deploy/yolov7_tiny_parking_kneron.onnx
 *.mp4
+!kneo_pi_deploy/*_daytime_backup.mp4
 *.bie
 
 # Calibration images & transient board test snapshots
